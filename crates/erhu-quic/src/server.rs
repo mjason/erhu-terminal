@@ -1,0 +1,170 @@
+use std::net::SocketAddr;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use erhu_protocol::{Attach, Kind, MAX_PAYLOAD, Size, TOKEN_LEN};
+use erhu_tty::{TerminalIo, spawn_pty};
+use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use subtle::ConstantTimeEq;
+use tokio::process::Command;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+use crate::{read_token, stream, tls};
+
+pub struct Service {
+    pub listen: SocketAddr,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    pub token_file: PathBuf,
+}
+
+pub async fn serve(config: Service, executable: PathBuf) -> Result<()> {
+    let token = read_token(&config.token_file)?;
+    let endpoint = Endpoint::server(tls::server(&config.cert, &config.key)?, config.listen)
+        .context("bind QUIC listener")?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut connections = JoinSet::new();
+    eprintln!("erhu service listening on {}", endpoint.local_addr()?);
+
+    loop {
+        tokio::select! {
+            _ = terminate.recv() => break,
+            _ = interrupt.recv() => break,
+            Some(result) = connections.join_next() => {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!("erhu connection: {error:#}"),
+                    Err(error) => eprintln!("erhu connection task: {error}"),
+                }
+            }
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break };
+                if connections.len() >= 64 {
+                    incoming.refuse();
+                    continue;
+                }
+                let executable = executable.clone();
+                connections.spawn(async move {
+                    let connection = timeout(Duration::from_secs(10), incoming).await??;
+                    handle(connection, &token, &executable).await
+                });
+            }
+        }
+    }
+    endpoint.close(0_u8.into(), b"service stopping");
+    connections.shutdown().await;
+    endpoint.wait_idle().await;
+    Ok(())
+}
+
+async fn handle(connection: Connection, token: &[u8; TOKEN_LEN], executable: &Path) -> Result<()> {
+    let (mut send, mut recv) = timeout(Duration::from_secs(10), connection.accept_bi()).await??;
+    let mut payload = [0; MAX_PAYLOAD];
+    let (kind, bytes) = timeout(
+        Duration::from_secs(10),
+        stream::receive(&mut recv, &mut payload),
+    )
+    .await??;
+    let request = Attach::decode(bytes);
+    let request = match (kind, request) {
+        (Kind::Attach, Ok(request)) if bool::from(token.ct_eq(request.token)) => request,
+        _ => {
+            stream::send(&mut send, Kind::Error, b"attach rejected").await?;
+            return finish(&mut send).await;
+        }
+    };
+
+    let mut command = Command::new(executable);
+    command
+        .args(["attach", request.session])
+        .env("TERM", "xterm-256color")
+        .env_remove("ZELLIJ")
+        .env_remove("ZELLIJ_SESSION_NAME")
+        .env_remove("ZELLIJ_PANE_ID");
+    let (pty, mut child) = match spawn_pty(command, request.size.cols, request.size.rows) {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            eprintln!("erhu spawn attach: {error}");
+            stream::send(&mut send, Kind::Error, b"could not start attach").await?;
+            return finish(&mut send).await;
+        }
+    };
+    stream::send(&mut send, Kind::Ready, &[]).await?;
+
+    let detached = {
+        // Keep the writer alive across a graceful detach. Cancelling a partial
+        // frame and then writing Exit would corrupt the stream.
+        let outbound = send_output(&mut send, &pty);
+        tokio::pin!(outbound);
+        tokio::select! {
+            inbound = receive_input(&mut recv, &pty) => {
+                inbound?;
+                // Kill only the attach client. Zellij owns the pane processes.
+                if child.try_wait()?.is_none() {
+                    child.kill().await?;
+                }
+                timeout(Duration::from_secs(10), &mut outbound).await??;
+                true
+            }
+            result = &mut outbound => {
+                result?;
+                false
+            }
+        }
+    };
+    let status = child.wait().await?;
+    let status = if detached {
+        0
+    } else {
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+    };
+    stream::send(&mut send, Kind::Exit, &status.to_be_bytes()).await?;
+    finish(&mut send).await
+}
+
+async fn receive_input(recv: &mut RecvStream, pty: &TerminalIo) -> Result<()> {
+    let mut payload = [0; MAX_PAYLOAD];
+    loop {
+        match stream::receive(recv, &mut payload).await? {
+            (Kind::Input, bytes) => pty.write_all(bytes).await?,
+            (Kind::Resize, bytes) => {
+                let size = Size::decode(bytes)?;
+                pty.resize(size.cols, size.rows)?;
+            }
+            (Kind::Detach, []) => return Ok(()),
+            _ => bail!("unexpected client frame"),
+        }
+    }
+}
+
+async fn send_output(send: &mut SendStream, pty: &TerminalIo) -> Result<()> {
+    let mut payload = [0; MAX_PAYLOAD];
+    loop {
+        match pty.read(&mut payload).await {
+            Ok(0) => break,
+            // Linux reports EIO after the last slave descriptor closes.
+            Err(error) if error.raw_os_error() == Some(erhu_tty::PTY_HANGUP) => break,
+            Err(error) => return Err(error.into()),
+            Ok(len) => stream::send(send, Kind::Output, &payload[..len]).await?,
+        }
+    }
+    Ok(())
+}
+
+async fn finish(send: &mut SendStream) -> Result<()> {
+    send.finish()?;
+    ensure!(
+        timeout(Duration::from_secs(10), send.stopped())
+            .await??
+            .is_none(),
+        "peer stopped reading before acknowledging the final frame"
+    );
+    Ok(())
+}

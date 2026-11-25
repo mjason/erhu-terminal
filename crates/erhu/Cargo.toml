@@ -1,0 +1,16 @@
+[package]
+name = "erhu"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = ["embedded-zellij"]
+embedded-zellij = ["dep:zellij"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+erhu-quic.workspace = true
+tokio.workspace = true
+zellij = { workspace = true, optional = true }

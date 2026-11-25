@@ -1,0 +1,3 @@
+[alias]
+check-fast = "check -p erhu --no-default-features"
+test-fast = "test -p erhu-protocol -p erhu-quic -p erhu-tty"

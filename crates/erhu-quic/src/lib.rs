@@ -1,0 +1,27 @@
+mod client;
+mod server;
+mod stream;
+mod tls;
+
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
+use erhu_protocol::TOKEN_LEN;
+
+pub use client::{Connect, connect};
+pub use server::{Service, serve};
+
+fn read_token(path: &Path) -> Result<[u8; TOKEN_LEN]> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read token file {}", path.display()))?;
+    let text = text.trim();
+    ensure!(
+        text.len() == TOKEN_LEN * 2 && text.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "token file must contain 64 hexadecimal characters"
+    );
+    let mut token = [0; TOKEN_LEN];
+    for (index, byte) in token.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)?;
+    }
+    Ok(token)
+}

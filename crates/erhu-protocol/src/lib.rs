@@ -1,0 +1,172 @@
+//! Wire framing shared by the CLI and daemon. See README.md for the Swift client contract.
+
+use std::io;
+
+pub const ALPN: &[u8] = b"erhu/1";
+pub const MAX_PAYLOAD: usize = 16 * 1024;
+pub const TOKEN_LEN: usize = 32;
+pub const HEADER_LEN: usize = 5;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Attach = 1,
+    Ready = 2,
+    Input = 3,
+    Output = 4,
+    Resize = 5,
+    Detach = 6,
+    Exit = 7,
+    Error = 8,
+}
+
+impl TryFrom<u8> for Kind {
+    type Error = io::Error;
+
+    fn try_from(value: u8) -> io::Result<Self> {
+        match value {
+            1 => Ok(Self::Attach),
+            2 => Ok(Self::Ready),
+            3 => Ok(Self::Input),
+            4 => Ok(Self::Output),
+            5 => Ok(Self::Resize),
+            6 => Ok(Self::Detach),
+            7 => Ok(Self::Exit),
+            8 => Ok(Self::Error),
+            _ => Err(invalid("unknown frame type")),
+        }
+    }
+}
+
+pub fn header(kind: Kind, len: usize) -> io::Result<[u8; HEADER_LEN]> {
+    if len > MAX_PAYLOAD {
+        return Err(invalid("frame too large"));
+    }
+    let mut bytes = [0; HEADER_LEN];
+    bytes[0] = kind as u8;
+    bytes[1..].copy_from_slice(&(len as u32).to_be_bytes());
+    Ok(bytes)
+}
+
+pub fn decode_header(bytes: [u8; HEADER_LEN]) -> io::Result<(Kind, usize)> {
+    let [kind, a, b, c, d] = bytes;
+    let len = u32::from_be_bytes([a, b, c, d]) as usize;
+    let kind = Kind::try_from(kind)?;
+    header(kind, len)?;
+    Ok((kind, len))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Size {
+    pub fn encode(self) -> [u8; 4] {
+        let [a, b] = self.cols.to_be_bytes();
+        let [c, d] = self.rows.to_be_bytes();
+        [a, b, c, d]
+    }
+
+    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let &[a, b, c, d] = bytes else {
+            return Err(invalid("invalid terminal size"));
+        };
+        let cols = u16::from_be_bytes([a, b]);
+        let rows = u16::from_be_bytes([c, d]);
+        if !(1..=1000).contains(&cols) || !(1..=1000).contains(&rows) {
+            return Err(invalid("terminal size out of range"));
+        }
+        Ok(Self { cols, rows })
+    }
+}
+
+pub struct Attach<'a> {
+    pub token: &'a [u8; TOKEN_LEN],
+    pub size: Size,
+    pub session: &'a str,
+}
+
+impl Attach<'_> {
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        validate_session(self.session)?;
+        let size = self.size.encode();
+        Size::decode(&size)?;
+        let mut bytes = Vec::with_capacity(TOKEN_LEN + size.len() + self.session.len());
+        bytes.extend(self.token);
+        bytes.extend(size);
+        bytes.extend(self.session.as_bytes());
+        Ok(bytes)
+    }
+
+    pub fn decode(bytes: &[u8]) -> io::Result<Attach<'_>> {
+        let (token, remaining) = bytes
+            .split_first_chunk::<TOKEN_LEN>()
+            .ok_or_else(|| invalid("incomplete attach request"))?;
+        let (size, session) = remaining
+            .split_first_chunk::<4>()
+            .ok_or_else(|| invalid("missing initial terminal size"))?;
+        let session = std::str::from_utf8(session).map_err(|_| invalid("invalid session name"))?;
+        validate_session(session)?;
+        Ok(Attach {
+            token,
+            size: Size::decode(size)?,
+            session,
+        })
+    }
+}
+
+fn validate_session(session: &str) -> io::Result<()> {
+    if session.len() <= 64
+        && session
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && session
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        Ok(())
+    } else {
+        Err(invalid(
+            "session must be 1–64 ASCII letters, digits, underscores or hyphens and start with a letter or digit",
+        ))
+    }
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_preserves_wire_order() {
+        let request = Attach {
+            token: &[0x42; TOKEN_LEN],
+            size: Size {
+                cols: 160,
+                rows: 48,
+            },
+            session: "work-1",
+        };
+        let bytes = request.encode().unwrap();
+        assert_eq!(&bytes[TOKEN_LEN..], b"\x00\xa0\x00\x30work-1");
+        let decoded = Attach::decode(&bytes).unwrap();
+        assert_eq!(decoded.token, request.token);
+        assert_eq!(decoded.size, request.size);
+        assert_eq!(decoded.session, request.session);
+    }
+
+    #[test]
+    fn rejects_invalid_frames_and_attach_arguments() {
+        assert!(decode_header([1, 0, 0, 64, 1]).is_err());
+        assert!(decode_header([99, 0, 0, 0, 0]).is_err());
+        assert!(Size::decode(&[0; 4]).is_err());
+        assert!(validate_session("--create").is_err());
+        assert!(validate_session("../work").is_err());
+    }
+}
