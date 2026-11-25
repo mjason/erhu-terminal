@@ -7,20 +7,38 @@ Erhu 将 Zellij 作为 Rust 库编译进同一个 `erhu` 命令。`erhu service`
 | `erhu` | 单一可执行文件。运行 Zellij distribution，分发 `service` 和 `connect`。 |
 | `erhu-protocol` | 无第三方依赖的帧头和消息编码。 |
 | `erhu-quic` | Quinn、TLS、令牌认证、远程终端转发。 |
+| `erhu-spc` | 编译进 distribution 的 Zellij WASM 插件，提供 Space 菜单。 |
 | `erhu-tty` | Unix TTY、PTY、窗口大小和本地终端模式恢复。 |
 
 ## 构建
 
-使用 Rust 2024 edition 和 Cargo resolver 3。默认构建内嵌 Zellij，使用 Zellij 发布包提供的插件资产。嵌入层关闭了 Zellij 的可选桌面终端和 Web 服务。网络层使用精简的 Quinn、rustls 和 Tokio features。
+使用 Rust 2024 edition 和 Cargo resolver 3。默认构建内嵌 Zellij，并自动将 Erhu 的 Space 菜单编译成 WASM。Linux 完整构建需要 pkg-config 和 OpenSSL、SQLite 的开发库，例如 Debian/Ubuntu 的 `libssl-dev` 和 `libsqlite3-dev`。嵌入层关闭了 Zellij 的可选桌面终端和 Web 服务。
 
 ```sh
-cargo build             # 完整 erhu
+rustup target add wasm32-wasip1
+cargo build --locked    # 完整 erhu
 cargo check-fast        # 检查 CLI 和 QUIC 路径，跳过编译 Zellij
 cargo test-fast         # 检查并测试 protocol、QUIC、TTY crates
 cargo fmt --all --check
 ```
 
 一个工作区共用 Cargo 的依赖缓存和默认 target 目录。开发 profile 为工作区保留行号，关闭依赖的调试信息。Cargo 仍需解析可选依赖，所以首次运行 fast 命令也需要访问 crates.io 或具备完整 registry 缓存。
+
+## Vim 风格操作和 Space 菜单
+
+会话启动时进入终端输入模式。**按一次 `Ctrl-d` 立即进入普通模式，400 毫秒内再按一次直接打开 Space 菜单**。两次之间的其他输入会打断手势。也可以在普通模式按 `Space` 打开菜单。Erhu 在终端输入模式会接管 `Ctrl-d`，pane 里的程序因此收不到原本的 `Ctrl-d`（例如 shell 的 EOF）。
+
+在普通模式里用 `h`、`j`、`k`、`l` 移动 pane 焦点。按 `i` 或 `Esc` 回到终端输入。
+
+| 按键 | 操作 |
+| --- | --- |
+| `SPC w s` / `SPC w v` | 向下 / 向右分屏 |
+| `SPC w w` | 列出当前 tab 的终端 pane，并跳转到所选 pane |
+| `SPC w f` / `SPC w x` | 切换当前 pane 的全屏状态 / 关闭当前 pane |
+| `SPC t n` / `SPC t t` | 创建 tab / 从实时 tab 列表中切换 |
+| `SPC s d` | 从会话分离 |
+
+`Space` 菜单出现后，可以直接按显示的快捷键，也可以用 `j/k` 或方向键选择后按 `Enter`。按 `Backspace` 返回上一级，按 `Esc` 或 `Space` 关闭菜单并回到普通模式。
 
 ## 启动
 

@@ -1,0 +1,16 @@
+[package]
+name = "erhu-spc"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+wasm-plugin = []
+
+[[bin]]
+name = "erhu_spc"
+path = "src/main.rs"
+required-features = ["wasm-plugin"]
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+zellij-tile.workspace = true

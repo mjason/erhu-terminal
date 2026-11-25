@@ -135,7 +135,10 @@ async fn run_service(_args: ArgMatches) -> Result<i32> {
 #[cfg(feature = "embedded-zellij")]
 fn run_zellij() -> Result<i32> {
     zellij::run(
-        zellij::Distribution::new("erhu", env!("CARGO_PKG_VERSION")).with_display_name("Erhu"),
+        zellij::Distribution::new("erhu", env!("CARGO_PKG_VERSION"))
+            .with_display_name("Erhu")
+            .with_config(include_str!("../assets/config.kdl"))
+            .with_plugin("erhu-spc", include_bytes!(env!("ERHU_SPC_WASM"))),
     );
     Ok(0)
 }

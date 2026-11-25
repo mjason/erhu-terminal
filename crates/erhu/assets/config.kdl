@@ -1,0 +1,25 @@
+default_mode "locked"
+scroll_mode_sync false
+show_setup_screen false
+show_startup_tips false
+show_release_notes false
+
+load_plugins {
+    "zellij:erhu-spc"
+}
+
+keybinds preset="unlock-first" unlock="Ctrl d" {
+    normal {
+        bind "Ctrl d" { SwitchToMode "Normal"; }
+        bind "i" "Esc" { SwitchToMode "Locked"; }
+        bind "h" "Left" { MoveFocus "Left"; }
+        bind "j" "Down" { MoveFocus "Down"; }
+        bind "k" "Up" { MoveFocus "Up"; }
+        bind "l" "Right" { MoveFocus "Right"; }
+        bind "Space" {
+            MessagePlugin "zellij:erhu-spc" {
+                name "bind-space"
+            }
+        }
+    }
+}

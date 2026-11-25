@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/erhu", "crates/erhu-protocol", "crates/erhu-quic", "crates/erhu-tty"]
+members = [
+    "crates/erhu",
+    "crates/erhu-protocol",
+    "crates/erhu-quic",
+    "crates/erhu-spc",
+    "crates/erhu-tty",
+]
 default-members = ["crates/erhu"]
 resolver = "3"
 
@@ -20,6 +26,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 subtle = "2.6"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "process", "rt", "signal", "time"] }
 zellij = { version = "=0.46.1", default-features = false }
+zellij-tile = "=0.46.1"
 
 [profile.dev]
 debug = "line-tables-only"
