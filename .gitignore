@@ -1,2 +1,17 @@
+# Cargo build output
 /target/
+
+# Local Erhu credentials and TLS files used by the README
 /.erhu-local/
+/server-chain.pem
+/server-key.pem
+/ca.pem
+
+# Local environment configuration
+/.env
+/.env.*
+!/.env.example
+!/.env.template
+
+# macOS metadata
+.DS_Store
