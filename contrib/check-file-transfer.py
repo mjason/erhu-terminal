@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Exercise erhu/2 with a TLS service and two clients in an isolated tmux server."""
+
+import http.cookiejar
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPCookieProcessor, Request, build_opener
+
+
+def wait(get, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if result := get():
+            return result
+        time.sleep(0.05)
+    raise AssertionError("timed out waiting for Erhu")
+
+
+def smoke(binary, root):
+    env = {key: value for key, value in os.environ.items()
+           if key != "TMUX" and not key.startswith("ZELLIJ")}
+    env.update(ZELLIJ_SOCKET_DIR=str(root / "socket"), XDG_CACHE_HOME=str(root / "cache"),
+               XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"),
+               SHELL=os.environ.get("ERHU_TEST_SHELL", shutil.which("zsh") or "/bin/bash"),
+               TERM="xterm-256color")
+
+    def run(*args, check=True):
+        return subprocess.run(args, cwd=root, env=env, text=True, capture_output=True,
+                              check=check, timeout=25)
+
+    def tmux(*args, check=True):
+        return run("tmux", "-S", str(root / "tmux"), *args, check=check).stdout
+
+    def shell(command, client="host"):
+        tmux("send-keys", "-t", client, "-l", command)
+        tmux("send-keys", "-t", client, "Enter")
+
+    def capture(client):
+        return tmux("capture-pane", "-pt", client, check=False)
+
+    def shown(client, value):
+        return wait(lambda: value in capture(client))
+
+    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+        "-addext", "basicConstraints=critical,CA:FALSE",
+        "-keyout", "key.pem", "-out", "cert.pem")
+    (root / "token").write_text(os.urandom(32).hex())
+    cfg = root / "config.kdl"
+    cfg.write_text("")
+    for name in ("receive", "other", "incoming", "site"):
+        (root / name).mkdir()
+    site = root / "site"
+    (site / "assets").mkdir()
+    (site / "index.html").write_text('<link rel="stylesheet" href="/assets/site.css">OK')
+    (site / "assets" / "site.css").write_text("body { color: blue }")
+    payload = b"\x00\xff" * 25000
+    (site / "assets" / "data.bin").write_bytes(payload)
+    (site / "escape").symlink_to(root / "token")
+    upload = root / "source"
+    upload.mkdir()
+    (upload / ".dotfile").write_bytes(payload)
+    openers = root / "openers"
+    openers.mkdir()
+    for executable in ("open", "xdg-open"):
+        opener = openers / executable
+        opener.write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$ERHU_TEST_PREVIEW_URL"\n')
+        opener.chmod(0o700)
+
+    server = None
+    try:
+        tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", "host", str(binary),
+             "--config", str(cfg), "attach", "--create", "files-smoke")
+        shown("host", "Ctrl-D")
+        shell("command -v erhu-get")
+        shown("host", "/erhu-get")
+        tmux("send-keys", "-t", "host", "-l", "erhu-get site/ind")
+        tmux("send-keys", "-t", "host", "Tab")
+        shown("host", "erhu-get site/index.html")
+        tmux("send-keys", "-t", "host", "C-u")
+        outside = run(env["SHELL"], "-c", "command -v erhu-get", check=False)
+        assert "/erhu-get" not in outside.stdout, outside.stdout
+        server = subprocess.Popen(
+            [str(binary), "service", "--listen", "127.0.0.1:0", "--cert", "cert.pem",
+             "--key", "key.pem", "--token-file", "token"],
+            cwd=root, env=env, stderr=subprocess.PIPE, text=True,
+        )
+        listening = server.stderr.readline()
+        assert listening.startswith("erhu service listening on 127.0.0.1:"), listening
+        port = listening.strip().rsplit(":", 1)[1]
+
+        def connect(name, destination, *flags):
+            tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", name, "env",
+                 f"PATH={openers}:{env['PATH']}",
+                 f"ERHU_TEST_PREVIEW_URL={root / (name + '.url')}", str(binary),
+                 "connect", "127.0.0.1", "files-smoke", "--name", name, "--port", port,
+                 "--ca", str(root / "cert.pem"), "--token-file", str(root / "token"),
+                 "--receive-dir", str(root / destination), "--open-preview", *flags)
+            shown(name, "Ctrl-D")
+
+        connect("desktop", "receive", "--upload", str(upload))
+        connect("phone", "other")
+        shell("erhu-get site")
+        shown("host", "use --to to choose a client")
+        assert not (root / "receive" / "site").exists()
+        shell("erhu-get --to desktop site")
+        copied = root / "receive" / "site"
+        wait(copied.is_dir)
+        assert (copied / "assets" / "data.bin").read_bytes() == payload
+        assert (copied / "escape").is_symlink()
+        assert not (root / "other" / "site").exists()
+        shell("erhu-get --to desktop site")
+        shown("host", "already exists")
+        assert (copied / "assets" / "data.bin").read_bytes() == payload
+        shell("erhu-put --to desktop incoming")
+        uploaded = root / "incoming" / "source"
+        wait(uploaded.is_dir)
+        assert (uploaded / ".dotfile").read_bytes() == payload
+        shell("erhu-wv --to desktop site/index.html &")
+        link = root / "desktop.url"
+        url = wait(lambda: link.read_text().strip() if link.exists() else None)
+        assert not (root / "phone.url").exists()
+        origin = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
+        browser = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        with browser.open(url, timeout=8) as response:
+            assert response.headers.get_content_type() == "text/html"
+            assert response.read().endswith(b"OK")
+        with browser.open(origin + "/assets/site.css", timeout=8) as response:
+            assert response.read() == b"body { color: blue }"
+        with browser.open(Request(origin + "/assets/data.bin", method="HEAD"), timeout=8) as response:
+            assert int(response.headers["Content-Length"]) == len(payload)
+        for path in ("/escape", "/%2e%2e/token"):
+            try:
+                browser.open(origin + path, timeout=8)
+            except HTTPError as error:
+                assert error.code == 404
+            else:
+                raise AssertionError(f"preview escaped its directory through {path}")
+        try:
+            build_opener().open(origin + "/index.html", timeout=8)
+        except HTTPError as error:
+            assert error.code == 403
+        else:
+            raise AssertionError("preview accepted a request without the preview grant")
+        shell("kill %1")
+
+        def preview_stopped():
+            try:
+                browser.open(origin + "/index.html", timeout=1)
+            except URLError:
+                return True
+            return False
+
+        wait(preview_stopped)
+        tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", "second",
+             str(binary), "--config", str(cfg), "attach", "--create", "files-other")
+        shown("second", "files-other")
+        tmux("send-keys", "-t", "desktop", "C-d")
+        shown("desktop", "Commands")
+        tmux("send-keys", "-t", "desktop", "e", "s")
+        selected = wait(lambda: re.search(r"\b([1-9])\s+files-other\b", capture("desktop")))
+        tmux("send-keys", "-t", "desktop", selected[1])
+        wait(lambda: "files-other" in capture("desktop").splitlines()[-1])
+        shell("erhu-get --to desktop site")
+        shown("host", "no client desktop attached to files-smoke")
+        (root / "after-switch.txt").write_text("routed to switched session")
+        shell("erhu-get --to desktop after-switch.txt", "second")
+        downloaded = root / "receive" / "after-switch.txt"
+        wait(downloaded.is_file)
+        assert downloaded.read_text() == "routed to switched session"
+        print("Shell completion, directory transfer, targeted preview, and file routing after session switch passed")
+    except Exception:
+        for client in ("host", "desktop", "phone", "second"):
+            print(f"{client}:\n{capture(client)}", file=sys.stderr)
+        raise
+    finally:
+        if server is not None:
+            server.terminate()
+            server.wait(timeout=10)
+        run(binary, "kill-session", "files-smoke", check=False)
+        run(binary, "kill-session", "files-other", check=False)
+        tmux("kill-server", check=False)
+
+
+if __name__ == "__main__":
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/erhu").resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="erhu-files-") as directory:
+        smoke(binary, Path(directory))

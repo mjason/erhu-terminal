@@ -7,16 +7,19 @@ use erhu_protocol::{Attach, Kind, MAX_PAYLOAD, Size};
 use erhu_tty::{LocalTerminal, TerminalIo};
 use quinn::{Endpoint, RecvStream, SendStream};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::{read_token, stream, tls};
+use crate::{files, read_token, stream, tls};
 
 pub struct Connect {
     pub host: String,
     pub port: u16,
     pub session: String,
+    pub name: Option<String>,
     pub ca: PathBuf,
     pub token_file: PathBuf,
+    pub files: files::ClientOptions,
 }
 
 pub async fn connect(config: Connect) -> Result<i32> {
@@ -47,6 +50,7 @@ pub async fn connect(config: Connect) -> Result<i32> {
         token: &token,
         size: size(&terminal.io)?,
         session: &config.session,
+        client: config.name.as_deref(),
     };
     stream::send(&mut send, Kind::Attach, &request.encode()?).await?;
     let mut payload = [0; MAX_PAYLOAD];
@@ -56,17 +60,24 @@ pub async fn connect(config: Connect) -> Result<i32> {
     )
     .await??
     {
-        (Kind::Ready, []) => terminal.enter_raw_mode()?,
+        (Kind::Ready, id) => {
+            eprintln!("Erhu connected as {}", std::str::from_utf8(id)?);
+            terminal.enter_raw_mode()?;
+        }
         (Kind::Error, message) => bail!("{}", String::from_utf8_lossy(message)),
         _ => bail!("expected attach response"),
     }
 
+    let output = receive_output(&mut recv, &terminal.io);
+    tokio::pin!(output);
+    let mut file_tasks = JoinSet::new();
+    file_tasks.spawn(async move { files::listen(&connection, config.files).await });
     tokio::select! {
         result = send_input(&mut send, &terminal.io, &mut resize) => {
             result?;
-            timeout(Duration::from_secs(15), receive_output(&mut recv, &terminal.io)).await?
+            timeout(Duration::from_secs(15), &mut output).await?
         }
-        result = receive_output(&mut recv, &terminal.io) => result,
+        result = &mut output => result,
         _ = terminate.recv() => Ok(143),
         _ = interrupt.recv() => Ok(130),
         _ = hangup.recv() => Ok(129),

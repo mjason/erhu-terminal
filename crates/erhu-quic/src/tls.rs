@@ -39,6 +39,7 @@ pub fn client(ca: &Path) -> Result<quinn::ClientConfig> {
 
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
     let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(8_u8.into());
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
     config.transport_config(Arc::new(transport));
     Ok(config)

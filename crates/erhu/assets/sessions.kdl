@@ -1,0 +1,18 @@
+layout {
+    pane borderless=true {
+        plugin location="zellij:erhu-spc-menu" {
+            session_manager true
+            standalone true
+        }
+    }
+}
+
+session_serialization false
+on_quit "quit"
+on_force_close "quit"
+
+keybinds clear-defaults=true {
+    shared {
+        bind "Ctrl q" { Quit; }
+    }
+}

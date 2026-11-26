@@ -2,7 +2,7 @@
 
 use std::io;
 
-pub const ALPN: &[u8] = b"erhu/1";
+pub const ALPN: &[u8] = b"erhu/2";
 pub const MAX_PAYLOAD: usize = 16 * 1024;
 pub const TOKEN_LEN: usize = 32;
 pub const HEADER_LEN: usize = 5;
@@ -86,17 +86,23 @@ pub struct Attach<'a> {
     pub token: &'a [u8; TOKEN_LEN],
     pub size: Size,
     pub session: &'a str,
+    pub client: Option<&'a str>,
 }
 
 impl Attach<'_> {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
-        validate_session(self.session)?;
+        validate_name(self.session)?;
         let size = self.size.encode();
         Size::decode(&size)?;
         let mut bytes = Vec::with_capacity(TOKEN_LEN + size.len() + self.session.len());
         bytes.extend(self.token);
         bytes.extend(size);
         bytes.extend(self.session.as_bytes());
+        if let Some(client) = self.client {
+            validate_name(client)?;
+            bytes.push(0);
+            bytes.extend(client.as_bytes());
+        }
         Ok(bytes)
     }
 
@@ -108,16 +114,24 @@ impl Attach<'_> {
             .split_first_chunk::<4>()
             .ok_or_else(|| invalid("missing initial terminal size"))?;
         let session = std::str::from_utf8(session).map_err(|_| invalid("invalid session name"))?;
-        validate_session(session)?;
+        let (session, client) = match session.split_once('\0') {
+            Some((session, client)) => (session, Some(client)),
+            None => (session, None),
+        };
+        validate_name(session)?;
+        if let Some(client) = client {
+            validate_name(client)?;
+        }
         Ok(Attach {
             token,
             size: Size::decode(size)?,
             session,
+            client,
         })
     }
 }
 
-fn validate_session(session: &str) -> io::Result<()> {
+fn validate_name(session: &str) -> io::Result<()> {
     if session.len() <= 64
         && session
             .as_bytes()
@@ -130,7 +144,7 @@ fn validate_session(session: &str) -> io::Result<()> {
         Ok(())
     } else {
         Err(invalid(
-            "session must be 1–64 ASCII letters, digits, underscores or hyphens and start with a letter or digit",
+            "name must be 1–64 ASCII letters, digits, underscores or hyphens and start with a letter or digit",
         ))
     }
 }
@@ -152,6 +166,7 @@ mod tests {
                 rows: 48,
             },
             session: "work-1",
+            client: None,
         };
         let bytes = request.encode().unwrap();
         assert_eq!(&bytes[TOKEN_LEN..], b"\x00\xa0\x00\x30work-1");
@@ -166,7 +181,25 @@ mod tests {
         assert!(decode_header([1, 0, 0, 64, 1]).is_err());
         assert!(decode_header([99, 0, 0, 0, 0]).is_err());
         assert!(Size::decode(&[0; 4]).is_err());
-        assert!(validate_session("--create").is_err());
-        assert!(validate_session("../work").is_err());
+        assert!(validate_name("--create").is_err());
+        assert!(validate_name("../work").is_err());
+    }
+
+    #[test]
+    fn named_attach_uses_a_nul_separator() {
+        let request = Attach {
+            token: &[0; TOKEN_LEN],
+            size: Size {
+                cols: 120,
+                rows: 40,
+            },
+            session: "work",
+            client: Some("desk"),
+        };
+        let bytes = request.encode().unwrap();
+        assert_eq!(&bytes[TOKEN_LEN..], b"\x00\x78\x00\x28work\x00desk");
+        assert_eq!(Attach::decode(&bytes).unwrap().client, Some("desk"));
+        assert!(Attach::decode(&bytes[..37]).is_ok());
+        assert!(Attach::decode(&bytes[..41]).is_err());
     }
 }

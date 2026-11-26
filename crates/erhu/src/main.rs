@@ -4,13 +4,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Arg, ArgMatches, Command, value_parser};
+use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 
 fn cli() -> Command {
     Command::new("erhu")
         .version(env!("CARGO_PKG_VERSION"))
         .about("A Zellij distribution with QUIC remote access")
         .subcommand_required(true)
+        .subcommand(Command::new("sessions").about("Open the interactive session manager"))
         .subcommand(
             Command::new("service")
                 .about("Run the QUIC service in the foreground")
@@ -44,8 +45,39 @@ fn cli() -> Command {
                         .value_parser(value_parser!(u16).range(1..)),
                 )
                 .arg(file("ca", "Trusted CA certificates in PEM"))
-                .arg(file("token-file", "File containing the access token")),
+                .arg(file("token-file", "File containing the access token"))
+                .arg(
+                    Arg::new("name")
+                        .long("name")
+                        .help("Client name for remote --to routing"),
+                )
+                .arg(optional_path(
+                    "receive-dir",
+                    "Directory for incoming downloads",
+                ))
+                .arg(optional_path(
+                    "upload",
+                    "File or directory to send on the next upload request",
+                ))
+                .arg(flag(
+                    "open-preview",
+                    "Open authorized previews in the local browser",
+                )),
         )
+}
+
+fn flag(name: &'static str, help: &'static str) -> Arg {
+    Arg::new(name)
+        .long(name)
+        .help(help)
+        .action(ArgAction::SetTrue)
+}
+
+fn optional_path(name: &'static str, help: &'static str) -> Arg {
+    Arg::new(name)
+        .long(name)
+        .help(help)
+        .value_parser(value_parser!(PathBuf))
 }
 
 fn file(name: &'static str, help: &'static str) -> Arg {
@@ -67,11 +99,16 @@ fn main() -> ExitCode {
                 .expect("required subcommand");
             run_remote(&command, args)
         }
+        Some("__file") => shell_file(args),
+        Some("sessions") => {
+            let _ = cli().get_matches();
+            open_sessions()
+        }
         Some("--help" | "-h" | "--version" | "-V") if args.next().is_none() => {
             if first == Some("--help".into()) || first == Some("-h".into()) {
                 let _ = cli().print_help();
                 #[cfg(feature = "embedded-zellij")]
-                println!("\nZellij commands include attach, list-sessions, action and setup.");
+                println!("\nZellij commands include attach, ls (list-sessions), action and setup.");
             } else {
                 println!("erhu {}", env!("CARGO_PKG_VERSION"));
             }
@@ -88,6 +125,33 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(feature = "embedded-zellij")]
+fn open_sessions() -> Result<i32> {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    if std::env::var_os("ZELLIJ_PANE_ID").is_some() {
+        command.args([
+            "action",
+            "launch-or-focus-plugin",
+            "--floating",
+            "--move-to-focused-tab",
+            "--configuration",
+            "session_manager=true",
+            "--",
+            "zellij:erhu-spc-menu",
+        ]);
+    } else {
+        command.args(["--new-session-with-layout", "erhu-sessions"]);
+    }
+    Err(command.exec().into())
+}
+
+#[cfg(not(feature = "embedded-zellij"))]
+fn open_sessions() -> Result<i32> {
+    anyhow::bail!("session management requires a build with the embedded-zellij feature")
+}
+
 fn run_remote(command: &str, mut args: ArgMatches) -> Result<i32> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -96,18 +160,114 @@ fn run_remote(command: &str, mut args: ArgMatches) -> Result<i32> {
         match command {
             "service" => run_service(args).await,
             "connect" => {
+                let open_preview = args.get_flag("open-preview");
                 let config = erhu_quic::Connect {
                     host: required(&mut args, "host"),
                     port: required(&mut args, "port"),
                     session: required(&mut args, "session"),
+                    name: args.remove_one("name"),
                     ca: required(&mut args, "ca"),
                     token_file: required(&mut args, "token-file"),
+                    files: erhu_quic::files::ClientOptions {
+                        receive_dir: args.remove_one("receive-dir"),
+                        upload: args.remove_one("upload"),
+                        open_preview,
+                    },
                 };
                 erhu_quic::connect(config).await
             }
             _ => unreachable!("only remote commands reach this dispatcher"),
         }
     })
+}
+
+fn shell_file(args: impl Iterator<Item = std::ffi::OsString>) -> Result<i32> {
+    use std::os::unix::process::CommandExt;
+
+    use anyhow::Context;
+    use erhu_quic::files::{Action, ShellRequest, request, socket_path};
+
+    let mut args = Command::new("erhu file")
+        .arg(
+            Arg::new("action")
+                .required(true)
+                .value_parser(["get", "put", "preview"]),
+        )
+        .arg(
+            Arg::new("path")
+                .required(true)
+                .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(Arg::new("to").long("to").help("Receiving client ID"))
+        .arg(flag(
+            "sudo",
+            "Run this operation through the remote terminal's sudo",
+        ))
+        .arg(flag("overwrite", "Replace an existing file on upload"))
+        .arg(optional_path("socket", "").hide(true))
+        .arg(Arg::new("session").long("session").hide(true))
+        .get_matches_from(std::iter::once("erhu file".into()).chain(args));
+    let action: String = required(&mut args, "action");
+    let path: PathBuf = required(&mut args, "path");
+    let target: Option<String> = args.remove_one("to");
+    let session = args
+        .remove_one("session")
+        .or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok())
+        .context("run this command from an Erhu pane")?;
+    let socket = match args
+        .remove_one("socket")
+        .or_else(|| std::env::var_os("ERHU_FILE_SOCKET").map(PathBuf::from))
+    {
+        Some(path) => path,
+        None => socket_path()?,
+    };
+    let overwrite = args.get_flag("overwrite");
+    anyhow::ensure!(!overwrite || action == "put", "--overwrite is for erhu-put");
+    let path = std::path::absolute(path)?;
+    if args.get_flag("sudo") {
+        let mut child = std::process::Command::new("sudo");
+        child
+            .arg("--")
+            .arg(std::env::current_exe()?)
+            .args(["__file", &action, "--session", &session, "--socket"])
+            .arg(&socket);
+        if let Some(target) = &target {
+            child.args(["--to", target]);
+        }
+        if overwrite {
+            child.arg("--overwrite");
+        }
+        return Err(child.arg("--").arg(&path).exec().into());
+    }
+    let action = match action.as_str() {
+        "get" => Action::Get,
+        "put" => Action::Put,
+        "preview" => Action::Preview,
+        _ => unreachable!("validated by clap"),
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut hangup = signal(SignalKind::hangup())?;
+            let transfer = request(ShellRequest {
+                action,
+                path,
+                session,
+                target,
+                socket,
+                overwrite,
+            });
+            tokio::select! {
+                result = transfer => result.map(|()| 0),
+                _ = interrupt.recv() => Ok(130),
+                _ = terminate.recv() => Ok(143),
+                _ = hangup.recv() => Ok(129),
+            }
+        })
 }
 
 fn required<T: Send + Sync + Clone + 'static>(args: &mut ArgMatches, name: &str) -> T {
@@ -134,13 +294,34 @@ async fn run_service(_args: ArgMatches) -> Result<i32> {
 
 #[cfg(feature = "embedded-zellij")]
 fn run_zellij() -> Result<i32> {
+    let bin = erhu_quic::files::install_commands(&std::env::current_exe()?)?;
+    let socket = erhu_quic::files::socket_path()?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let inherited = std::env::split_paths(&path).filter(|path| path != &bin);
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(inherited))?;
+    let config = format!(
+        "{}\nenv {{\n    PATH {:?}\n    ERHU_FILE_SOCKET {:?}\n}}\n",
+        include_str!("../assets/config.kdl"),
+        path,
+        socket
+    );
+    if let Some(path) = std::env::var_os(erhu_quic::session_status::SOCKET_ENV) {
+        // The attach process has not started any threads yet. Keep the private
+        // reporting socket out of servers and shells it may subsequently spawn.
+        unsafe { std::env::remove_var(erhu_quic::session_status::SOCKET_ENV) };
+        erhu_quic::session_status::report(std::path::Path::new(&path))?;
+    }
     zellij::run(
         zellij::Distribution::new("erhu", env!("CARGO_PKG_VERSION"))
             .with_display_name("Erhu")
-            .with_config(include_str!("../assets/config.kdl"))
+            .with_config(Box::leak(config.into_boxed_str()))
             .with_layout(zellij::DistributionLayout::new(
                 "erhu",
                 include_str!("../assets/layout.kdl"),
+            ))
+            .with_layout(zellij::DistributionLayout::new(
+                "erhu-sessions",
+                include_str!("../assets/sessions.kdl"),
             ))
             .with_plugin("erhu-spc", include_bytes!(env!("ERHU_SPC_LAUNCHER_WASM")))
             .with_plugin("erhu-spc-menu", include_bytes!(env!("ERHU_SPC_WASM")))

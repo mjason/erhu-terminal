@@ -1,5 +1,7 @@
 mod client;
+pub mod files;
 mod server;
+pub mod session_status;
 mod stream;
 mod tls;
 

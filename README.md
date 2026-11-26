@@ -1,6 +1,6 @@
 # Erhu
 
-Erhu 将 Zellij 作为 Rust 库编译进同一个 `erhu` 命令。`erhu service` 在 Linux 上监听 QUIC，接到请求后为 `erhu attach` 分配一个 PTY。远程终端 CLI 和未来的 SwiftTerm 客户端共享 `erhu/1` 协议。
+Erhu 将 Zellij 作为 Rust 库编译进同一个 `erhu` 命令。`erhu service` 在 Linux 上监听 QUIC，为远程终端附加、文件传输和网页预览提供 `erhu/2` 协议。
 
 | Crate | 职责 |
 | --- | --- |
@@ -41,9 +41,17 @@ cargo fmt --all --check
 | `SPC w r g` / `SPC w r s` | 放大 / 缩小当前 pane |
 | `SPC w f` / `SPC w x` | 切换当前 pane 的全屏状态 / 关闭当前 pane |
 | `SPC w a` | 显示或隐藏浮动 pane |
+| `SPC e s` | 从运行中的会话列表切换当前客户端 |
+| `SPC e m` | 打开会话管理界面 |
 | `SPC e d` | 从会话分离 |
 
 分离后可用同名重新连接，运行中的程序和窗格都保留。退出最后一个终端会结束会话。Erhu 默认关闭布局自动保存，同名新会话按默认布局启动。旧版本已有的快照仍可能在 `erhu list-sessions` 中显示为 `EXITED`，可以用 `erhu delete-session <会话名>` 清理对应的旧快照。
+
+## 会话管理
+
+`erhu ls` 列出执行命令的机器上的运行会话和已退出的会话。脚本可以用 `erhu ls --no-formatting` 获得无颜色的列表。在 Erhu 会话内外均可运行 `erhu sessions` 打开管理界面，会话内也可按 `Ctrl-D`、`e`、`m`。
+
+用上下键选择，`Enter` 连接或恢复会话，`r` 刷新列表。按 `x` 或 `Delete` 打开确认界面，再按 `y` 确认。选中 **Running** 会结束整个会话及其进程，包括标记为 **Current** 的当前会话。选中 **Exited** 会删除该会话的快照。按 `n` 或 `Esc` 取消确认，按 `Esc` 关闭管理界面。
 
 菜单底部显示当前选中操作的说明。可以按显示的快捷键、用鼠标选择，或用上下方向键移动后按 `Enter`。在方向焦点子菜单里，`h/j/k/l` 直接执行操作。按 `Backspace` 或左方向键返回上一级，按 `Esc`、`Space` 或再按一次 `Ctrl-D` 关闭菜单。
 
@@ -87,6 +95,43 @@ erhu connect server.example.com work --port 4433 \
 
 默认监听地址是 `127.0.0.1:4433`。客户端断线时退出本次 attach，重跑 `erhu connect` 可以重新接入。跨 `erhu service` 重启保留会话时，让会话和服务分别由独立进程或服务单元托管。
 
+## 文件传输与网页预览
+
+新开的 Erhu 窗格会把私有命令目录加入自己进程的 `PATH`。在原来的 shell 中输入命令，用 `Tab` 补全路径。相对路径从当前窗格的工作目录解析。
+
+```sh
+erhu-get ./dist
+erhu-put ./assets
+erhu-wv ./dist/index.html &
+```
+
+`erhu-get` 把远端文件或目录交给客户端。`erhu-put` 接收客户端选中的文件或目录。已有目录作为接收容器，其他路径作为精确目标。`erhu-wv` 以入口文件的父目录为站点根，命令在运行期间提供预览。停止后台任务会结束远端预览。
+
+单个远端客户端时直接交付。多端同时连接时，例如 `erhu-wv --to macbook ./dist/index.html &`。客户端在连接时使用 `--name macbook` 指定名称。普通文件操作用远端 shell 用户的权限。需要提权时加 `--sudo`，由该终端里的 sudo 授权这个命令。上传默认拒绝同名目标，可以用 `--overwrite` 替换现有非目录目标。
+
+同一用户和 `ZELLIJ_SOCKET_DIR` 下由一个 `erhu service` 接收窗格发来的文件命令。服务端和窗格使用相同的会话运行目录。
+
+命令行客户端显式开启本机操作。文件路径都是本机路径，`--upload` 仅供下一次上传请求使用。`--open-preview` 在本机浏览器打开预览。
+
+```sh
+erhu connect server.example.com work --name macbook --ca ca.pem \
+  --token-file .erhu-local/token --receive-dir ./downloads \
+  --upload ./photos --open-preview
+```
+
 ## Swift 原生客户端接入
 
-macOS 或 iOS 客户端使用 Swift 的 Network.framework 和 SwiftTerm，可直接连接现有 `erhu service`。见 [远程终端协议 erhu/1](docs/remote-protocol.md)，其中包含连接时序、帧格式、错误处理、测试向量和联调步骤。
+Swift 客户端使用 Network.framework 和 SwiftTerm，通过同一连接接收终端和文件操作。见 [远程协议 erhu/2](docs/remote-protocol.md)，包括操作流、消息格式和可复现的双客户端联调测试。
+
+## 版本更新
+
+Erhu 把 Zellij、默认布局和插件一起编进单个二进制。当前从选定的 Git 版本重新安装。在仓库根目录执行：
+
+```sh
+cargo install --path crates/erhu --locked --force
+erhu --version
+```
+
+先在服务端和客户端构建同一个版本，再停止并重启旧的 `erhu service`，用新客户端重连。重启服务会断开远端连接。会话和服务是独立进程，仍在运行的会话由原来的 Zellij 进程持有。升级内嵌 Zellij 或更换默认布局和插件时，开启新会话使用新版本。
+
+制作正式发行版时更新 workspace 版本并打 Git 标签，为每个平台发布对应二进制和校验和。保留上一版二进制，回滚时切回它并重启服务。应用版本号和 QUIC ALPN 分别管理。改变线上帧格式时同步更新协议文档和客户端。

@@ -13,7 +13,10 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::{read_token, stream, tls};
+use crate::{
+    files::{broker::Hub, runtime::Socket},
+    read_token, stream, tls,
+};
 
 pub struct Service {
     pub listen: SocketAddr,
@@ -29,6 +32,9 @@ pub async fn serve(config: Service, executable: PathBuf) -> Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut connections = JoinSet::new();
+    let mut transfers = JoinSet::new();
+    let socket = Socket::bind()?;
+    let hub = Hub::default();
     eprintln!("erhu service listening on {}", endpoint.local_addr()?);
 
     loop {
@@ -42,6 +48,16 @@ pub async fn serve(config: Service, executable: PathBuf) -> Result<()> {
                     Err(error) => eprintln!("erhu connection task: {error}"),
                 }
             }
+            Some(result) = transfers.join_next() => {
+                if let Ok(Err(error)) = result {
+                    eprintln!("erhu file relay: {error:#}");
+                }
+            }
+            local = socket.listener.accept(), if transfers.len() < 64 => {
+                let (stream, _) = local?;
+                let hub = hub.clone();
+                transfers.spawn(async move { hub.relay(stream).await });
+            }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
                 if connections.len() >= 64 {
@@ -49,20 +65,27 @@ pub async fn serve(config: Service, executable: PathBuf) -> Result<()> {
                     continue;
                 }
                 let executable = executable.clone();
+                let hub = hub.clone();
                 connections.spawn(async move {
                     let connection = timeout(Duration::from_secs(10), incoming).await??;
-                    handle(connection, &token, &executable).await
+                    handle(connection, &token, &executable, hub).await
                 });
             }
         }
     }
     endpoint.close(0_u8.into(), b"service stopping");
     connections.shutdown().await;
+    transfers.shutdown().await;
     endpoint.wait_idle().await;
     Ok(())
 }
 
-async fn handle(connection: Connection, token: &[u8; TOKEN_LEN], executable: &Path) -> Result<()> {
+async fn handle(
+    connection: Connection,
+    token: &[u8; TOKEN_LEN],
+    executable: &Path,
+    hub: Hub,
+) -> Result<()> {
     let (mut send, mut recv) = timeout(Duration::from_secs(10), connection.accept_bi()).await??;
     let mut payload = [0; MAX_PAYLOAD];
     let (kind, bytes) = timeout(
@@ -79,10 +102,23 @@ async fn handle(connection: Connection, token: &[u8; TOKEN_LEN], executable: &Pa
         }
     };
 
+    let status = tempfile::Builder::new()
+        .prefix("c-")
+        .rand_bytes(8)
+        .tempdir_in(crate::files::runtime::directory()?)?;
+    let status_socket = status.path().join("session");
+    let registration = match hub.register(status_socket.clone(), request.client, connection) {
+        Ok(registration) => registration,
+        Err(error) => {
+            stream::send(&mut send, Kind::Error, error.to_string().as_bytes()).await?;
+            return finish(&mut send).await;
+        }
+    };
     let mut command = Command::new(executable);
     command
         .args(["attach", request.session])
         .env("TERM", "xterm-256color")
+        .env(crate::session_status::SOCKET_ENV, status_socket)
         .env_remove("ZELLIJ")
         .env_remove("ZELLIJ_SESSION_NAME")
         .env_remove("ZELLIJ_PANE_ID");
@@ -94,7 +130,7 @@ async fn handle(connection: Connection, token: &[u8; TOKEN_LEN], executable: &Pa
             return finish(&mut send).await;
         }
     };
-    stream::send(&mut send, Kind::Ready, &[]).await?;
+    stream::send(&mut send, Kind::Ready, registration.id.as_bytes()).await?;
 
     let detached = {
         // Keep the writer alive across a graceful detach. Cancelling a partial

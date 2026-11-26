@@ -20,11 +20,11 @@ clap = { version = "4.6", default-features = false, features = ["std", "help", "
 erhu-protocol = { path = "crates/erhu-protocol" }
 erhu-quic = { path = "crates/erhu-quic" }
 erhu-tty = { path = "crates/erhu-tty" }
-nix = { version = "0.32", features = ["fs", "process", "term"] }
+nix = { version = "0.32", features = ["dir", "fs", "process", "term", "user"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 subtle = "2.6"
-tokio = { version = "1.54", features = ["io-util", "macros", "net", "process", "rt", "signal", "time"] }
+tokio = { version = "1.54", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 zellij = { version = "=0.46.1", default-features = false }
 zellij-tile = "=0.46.1"
 

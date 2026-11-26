@@ -16,6 +16,12 @@ struct SpaceMenu {
     selected: usize,
     tabs: Vec<TabInfo>,
     panes: PaneManifest,
+    sessions: Vec<(String, bool)>,
+    managed_sessions: Vec<Session>,
+    pending_session: Option<Session>,
+    session_status: Option<String>,
+    from_spc: bool,
+    standalone: bool,
     descriptions: Descriptions,
     popup_height: usize,
     rendered: Option<(tui::Layout, Vec<Command>)>,
@@ -25,11 +31,20 @@ register_plugin!(SpaceMenu);
 
 impl ZellijPlugin for SpaceMenu {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
+        self.from_spc = configuration
+            .get("session_manager")
+            .is_none_or(|v| v != "true");
+        self.standalone = configuration.get("standalone").is_some_and(|v| v == "true");
         self.descriptions = Descriptions::from_configuration(configuration);
+        if !self.from_spc {
+            self.page = Page::ManageSessions;
+            self.refresh_sessions();
+        }
         self.popup_height = height(self.entries().len());
         subscribe(&[
             EventType::Key,
             EventType::Mouse,
+            EventType::Timer,
             EventType::TabUpdate,
             EventType::PaneUpdate,
         ]);
@@ -55,11 +70,16 @@ impl ZellijPlugin for SpaceMenu {
                 }
             }
             Event::Key(key) if key == spc_key() => {
-                close_self();
+                self.close();
                 false
             }
             Event::Key(key) if key.has_no_modifiers() => self.key(key.bare_key),
             Event::Mouse(mouse) => self.mouse(mouse),
+            Event::Timer(_) if self.page == Page::ManageSessions => {
+                self.refresh_sessions();
+                self.resize_popup();
+                true
+            }
             _ => false,
         }
     }
@@ -81,16 +101,38 @@ impl ZellijPlugin for SpaceMenu {
                 current: entry.current,
             })
             .collect();
-        print!(
-            "{}",
-            tui::render(
+        let output = match self.page {
+            Page::ManageSessions => tui::render_with_help(
+                layout,
+                self.page.title(),
+                &items,
+                selected,
+                (
+                    "↑↓ Move  Enter Open  x Stop/Delete  r Refresh  Esc",
+                    "↑↓  Enter  x  r  Esc",
+                ),
+                self.session_status.as_deref(),
+            ),
+            Page::ConfirmSessionAction => {
+                let detail = self.pending_session.as_ref().map(Session::confirmation);
+                tui::render_with_help(
+                    layout,
+                    self.page.title(),
+                    &items,
+                    selected,
+                    ("y Confirm   n / Esc Cancel", "y  n  Esc"),
+                    detail.as_deref(),
+                )
+            }
+            _ => tui::render(
                 layout,
                 self.page.title(),
                 self.page.parent().is_some(),
                 &items,
-                selected
-            )
-        );
+                selected,
+            ),
+        };
+        print!("{output}");
         self.rendered = Some((layout, entries.iter().map(|entry| entry.command).collect()));
     }
 }
@@ -100,7 +142,7 @@ impl SpaceMenu {
         let count = self.entries().len();
         self.selected = self.selected.min(count.saturating_sub(1));
         let height = height(count);
-        if height != self.popup_height {
+        if self.from_spc && height != self.popup_height {
             self.popup_height = height;
             set_popup_size(WIDTH, height);
         }
@@ -130,6 +172,28 @@ impl SpaceMenu {
     }
 
     fn key(&mut self, key: BareKey) -> bool {
+        match (self.page, key) {
+            (Page::ManageSessions, BareKey::Char('x') | BareKey::Delete) => {
+                if let Some(session) = self.managed_sessions.get(self.selected).cloned() {
+                    self.pending_session = Some(session);
+                    self.open(Page::ConfirmSessionAction);
+                    return true;
+                }
+                return false;
+            }
+            (Page::ManageSessions, BareKey::Char('r')) => {
+                self.refresh_sessions();
+                self.resize_popup();
+                return true;
+            }
+            (
+                Page::ConfirmSessionAction,
+                BareKey::Esc | BareKey::Backspace | BareKey::Left | BareKey::Char(' '),
+            ) => {
+                return self.activate(Command::CancelSessionAction);
+            }
+            _ => {}
+        }
         let entries = self.entries();
         self.selected = self.selected.min(entries.len().saturating_sub(1));
         if let BareKey::Char(key) = key
@@ -139,11 +203,13 @@ impl SpaceMenu {
         }
         let entry = match key {
             BareKey::Esc | BareKey::Char(' ') => {
-                close_self();
+                self.close();
                 return false;
             }
             BareKey::Backspace | BareKey::Left => {
-                if let Some(parent) = self.page.parent() {
+                if self.from_spc
+                    && let Some(parent) = self.page.parent()
+                {
                     self.open(parent);
                     return true;
                 }
@@ -169,6 +235,55 @@ impl SpaceMenu {
                 self.open(page);
                 true
             }
+            Command::FocusSession(index) => {
+                if let Some((name, false)) = self.sessions.get(index) {
+                    switch_session(Some(name));
+                }
+                close_self();
+                false
+            }
+            Command::OpenManagedSession(index) => {
+                if let Some(session) = self.managed_sessions.get(index)
+                    && !session.current
+                {
+                    if self.standalone {
+                        switch_session_and_close_current(&session.name, None, None);
+                        return false;
+                    }
+                    switch_session(Some(&session.name));
+                }
+                self.close();
+                false
+            }
+            Command::CancelSessionAction => {
+                self.return_to_session_list();
+                self.resize_popup();
+                true
+            }
+            Command::ExecuteSessionAction => {
+                let Some(session) = self.pending_session.clone() else {
+                    return false;
+                };
+                let result = session.finish();
+                self.return_to_session_list();
+                match result {
+                    Ok(()) if session.current => return false,
+                    Ok(()) => {
+                        self.managed_sessions
+                            .retain(|entry| entry.name != session.name);
+                        // A stopped server may still be removing its socket or saving its layout.
+                        if session.running {
+                            set_timeout(1.0);
+                        }
+                    }
+                    Err(error) => {
+                        self.refresh_sessions();
+                        self.session_status = Some(error);
+                    }
+                }
+                self.resize_popup();
+                true
+            }
             command => {
                 command.run(&self.tabs);
                 close_self();
@@ -178,10 +293,67 @@ impl SpaceMenu {
     }
 
     fn open(&mut self, page: Page) {
+        if page == Page::SessionsList {
+            self.sessions = get_session_list()
+                .map(|snapshot| {
+                    snapshot
+                        .live_sessions
+                        .into_iter()
+                        .map(|session| (session.name, session.is_current_session))
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        if page == Page::ManageSessions {
+            self.refresh_sessions();
+        }
         self.page = page;
         self.selected = 0;
         self.rendered = None;
         self.resize_popup();
+    }
+
+    fn close(&self) {
+        if self.standalone {
+            quit_zellij();
+        } else {
+            close_self();
+        }
+    }
+
+    fn refresh_sessions(&mut self) {
+        self.rendered = None;
+        match Session::list(self.standalone) {
+            Ok(sessions) => {
+                if let Some(selected) = self.managed_sessions.get(self.selected)
+                    && let Some(index) = sessions
+                        .iter()
+                        .position(|session| session.name == selected.name)
+                {
+                    self.selected = index;
+                }
+                self.managed_sessions = sessions;
+                self.session_status = None;
+            }
+            Err(error) => {
+                self.managed_sessions.clear();
+                self.session_status = Some(error);
+            }
+        }
+    }
+
+    fn return_to_session_list(&mut self) {
+        self.selected = self
+            .pending_session
+            .take()
+            .and_then(|pending| {
+                self.managed_sessions
+                    .iter()
+                    .position(|session| session.name == pending.name)
+            })
+            .unwrap_or_default();
+        self.page = Page::ManageSessions;
+        self.rendered = None;
     }
 
     fn entries(&self) -> Vec<Entry> {
@@ -270,7 +442,71 @@ impl SpaceMenu {
                     ResizePane(Resize::Decrease),
                 ),
             ],
-            Session => vec![Entry::new('d', "Detach", Description::Detach, Detach)],
+            Session => vec![
+                Entry::new(
+                    's',
+                    "Switch session…",
+                    Description::SessionList,
+                    Menu(SessionsList),
+                ),
+                Entry::new(
+                    'm',
+                    "Manage sessions…",
+                    Description::ManageSessions,
+                    Menu(ManageSessions),
+                ),
+                Entry::new('d', "Detach", Description::Detach, Detach),
+            ],
+            SessionsList => self
+                .sessions
+                .iter()
+                .enumerate()
+                .map(|(index, (name, current))| {
+                    Entry::live(
+                        index,
+                        name,
+                        *current,
+                        Description::FocusSession,
+                        FocusSession(index),
+                    )
+                })
+                .collect(),
+            ManageSessions => self
+                .managed_sessions
+                .iter()
+                .enumerate()
+                .map(|(index, session)| {
+                    let status = if session.running { "Running" } else { "Exited" };
+                    let description = if session.running {
+                        Description::StopSession
+                    } else {
+                        Description::DeleteSession
+                    };
+                    let mut entry = Entry::live(
+                        index,
+                        &format!("{status}  ·  {}", session.name),
+                        session.current,
+                        description,
+                        OpenManagedSession(index),
+                    );
+                    entry.key = None;
+                    entry
+                })
+                .collect(),
+            ConfirmSessionAction => vec![
+                Entry::new(
+                    'n',
+                    "Cancel",
+                    Description::ManageSessions,
+                    CancelSessionAction,
+                ),
+                Entry::new(
+                    'y',
+                    "Confirm",
+                    Description::ManageSessions,
+                    ExecuteSessionAction,
+                ),
+            ],
             TabsList => self
                 .tabs
                 .iter()
@@ -314,6 +550,9 @@ enum Page {
     Root,
     Windows,
     Session,
+    SessionsList,
+    ManageSessions,
+    ConfirmSessionAction,
     TabsList,
     PanesList,
     PaneFocus,
@@ -326,6 +565,9 @@ impl Page {
             Self::Root => "Commands",
             Self::Windows => "Pane tools",
             Self::Session => "Session",
+            Self::SessionsList => "Switch session",
+            Self::ManageSessions => "Manage sessions",
+            Self::ConfirmSessionAction => "Confirm session action",
             Self::TabsList => "Switch tab",
             Self::PanesList => "Switch pane",
             Self::PaneFocus => "Panes / Move focus",
@@ -337,7 +579,67 @@ impl Page {
         match self {
             Self::Root => None,
             Self::Windows | Self::Session | Self::TabsList | Self::PanesList => Some(Self::Root),
+            Self::SessionsList | Self::ManageSessions => Some(Self::Session),
+            Self::ConfirmSessionAction => Some(Self::ManageSessions),
             Self::PaneFocus | Self::PaneResize => Some(Self::Windows),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Session {
+    name: String,
+    running: bool,
+    current: bool,
+}
+
+impl Session {
+    fn list(hide_current: bool) -> Result<Vec<Self>, String> {
+        let snapshot = get_session_list()?;
+        let mut running: Vec<_> = snapshot
+            .live_sessions
+            .into_iter()
+            .filter(|session| !(hide_current && session.is_current_session))
+            .map(|session| Self {
+                name: session.name,
+                current: session.is_current_session,
+                running: true,
+            })
+            .collect();
+        let mut exited: Vec<_> = snapshot
+            .resurrectable_sessions
+            .into_iter()
+            .map(|(name, _)| Self {
+                name,
+                running: false,
+                current: false,
+            })
+            .collect();
+        running.sort_by(|a, b| a.name.cmp(&b.name));
+        exited.sort_by(|a, b| a.name.cmp(&b.name));
+        running.extend(exited);
+        Ok(running)
+    }
+
+    fn confirmation(&self) -> String {
+        if self.running {
+            format!("Stop {} and end its running programs?", self.name)
+        } else {
+            format!("Permanently delete the saved session {}?", self.name)
+        }
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        if !Self::list(false)?
+            .iter()
+            .any(|other| other.name == self.name && other.running == self.running)
+        {
+            return Err("Session state changed. Select the session again.".into());
+        }
+        if self.running {
+            kill_sessions(&[&self.name])
+        } else {
+            delete_dead_session(&self.name)
         }
     }
 }
@@ -397,13 +699,21 @@ enum Command {
     ClosePane,
     NewTab,
     FocusTab(usize),
+    FocusSession(usize),
+    OpenManagedSession(usize),
+    CancelSessionAction,
+    ExecuteSessionAction,
     Detach,
 }
 
 impl Command {
     fn run(self, tabs: &[TabInfo]) {
         match self {
-            Self::Menu(_) => unreachable!("submenu handled by the menu"),
+            Self::Menu(_)
+            | Self::FocusSession(_)
+            | Self::OpenManagedSession(_)
+            | Self::CancelSessionAction
+            | Self::ExecuteSessionAction => unreachable!("handled by the menu"),
             Self::Split(direction) => run_action(
                 Action::NewPane {
                     direction: Some(direction),

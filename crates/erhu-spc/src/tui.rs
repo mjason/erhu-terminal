@@ -79,6 +79,22 @@ pub fn render(
     items: &[Item<'_>],
     selected: usize,
 ) -> String {
+    let help = if subpage {
+        ("↑↓ Move   Enter   ← Back   Esc Close", "↑↓  Enter  ←  Esc")
+    } else {
+        ("↑↓ Move   Enter Select   Esc Close", "↑↓  Enter  Esc")
+    };
+    render_with_help(layout, title, items, selected, help, None)
+}
+
+pub fn render_with_help(
+    layout: Layout,
+    title: &str,
+    items: &[Item<'_>],
+    selected: usize,
+    help: (&str, &str),
+    detail: Option<&str>,
+) -> String {
     let mut frame = Frame {
         output: String::new(),
         layout,
@@ -152,7 +168,8 @@ pub fn render(
         if layout.framed {
             frame.rule('├', '┤');
         }
-        let text = items.get(selected).map_or("", |item| item.description);
+        let text =
+            detail.unwrap_or_else(|| items.get(selected).map_or("", |item| item.description));
         let details = wrap(
             text,
             layout
@@ -170,20 +187,10 @@ pub fn render(
     }
     if layout.help {
         frame.line(HEADER, |line| {
-            let help = if subpage {
-                "↑↓ Move   Enter   ← Back   Esc Close"
+            let help = if line.remaining() > help.0.width() {
+                help.0
             } else {
-                "↑↓ Move   Enter Select   Esc Close"
-            };
-            let compact = if subpage {
-                "↑↓  Enter  ←  Esc"
-            } else {
-                "↑↓  Enter  Esc"
-            };
-            let help = if line.remaining() > help.width() {
-                help
-            } else {
-                compact
+                help.1
             };
             line.space(1, HEADER);
             line.text(help, SECONDARY, HEADER, false);
