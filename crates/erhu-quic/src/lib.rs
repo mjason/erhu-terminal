@@ -11,6 +11,8 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use erhu_protocol::TOKEN_LEN;
 
+const TERMINAL_TYPE: &str = "xterm-256color";
+
 pub use client::{Connect, Remote, connect, list_sessions};
 pub use erhu_protocol::MAIN_SESSION;
 pub use server::{Service, serve};

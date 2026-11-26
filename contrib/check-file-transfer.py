@@ -85,7 +85,8 @@ def smoke(binary, root):
         server = subprocess.Popen(
             [str(binary), "service", "--listen", "127.0.0.1:0", "--cert", "cert.pem",
              "--key", "key.pem", "--token-file", "token"],
-            cwd=root, env=env, stderr=subprocess.PIPE, text=True,
+            cwd=root, env={key: value for key, value in env.items() if key != "TERM"},
+            stderr=subprocess.PIPE, text=True,
         )
         listening = server.stderr.readline()
         assert listening.startswith("erhu service listening on 127.0.0.1:"), listening
@@ -127,6 +128,15 @@ def smoke(binary, root):
         tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", "default", str(binary),
              "connect", "127.0.0.1", *remote_args, "--token-file", str(root / "token"))
         wait(lambda: re.search(r"SPC\s+main\b", capture("default")))
+        shell(r"""printf 'ERHU_TERM=%s\n' "$TERM" """, "default")
+        reported_term = wait(lambda: re.search(r"^ERHU_TERM=(.*)$", capture("default"), re.MULTILINE))
+        assert reported_term[1] == "xterm-256color", reported_term[0]
+        shell(r"clear && printf 'ERHU_CLEAR_OK\n'", "default")
+        wait(lambda: re.search(r"^ERHU_CLEAR_OK$", capture("default"), re.MULTILINE))
+        shell(r"""IFS= read -r text; printf 'ERHU_INPUT=%s\n' "$text" """, "default")
+        tmux("send-keys", "-t", "default", "c", "l", "e", "a", "r", "Enter")
+        reported_input = wait(lambda: re.search(r"^ERHU_INPUT=(.*)$", capture("default"), re.MULTILINE))
+        assert reported_input[1] == "clear", reported_input[0]
         tmux("send-keys", "-t", "default", "C-d")
         shown("default", "Commands")
         tmux("send-keys", "-t", "default", "e", "m")

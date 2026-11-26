@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::{
+    TERMINAL_TYPE,
     files::{broker::Hub, runtime::Socket},
     read_token,
     sessions::{self, RunningSessions},
@@ -154,7 +155,7 @@ async fn handle(
     let mut command = Command::new(executable);
     command
         .args(["attach", request.session])
-        .env("TERM", "xterm-256color")
+        .env("TERM", TERMINAL_TYPE)
         .env(crate::session_status::SOCKET_ENV, status_socket)
         .env_remove("ZELLIJ")
         .env_remove("ZELLIJ_SESSION_NAME")

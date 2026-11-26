@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::time::{interval, timeout};
 
+use crate::TERMINAL_TYPE;
+
 pub type RunningSessions = fn() -> Result<Vec<String>>;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -33,6 +35,8 @@ pub async fn ensure_main(executable: &Path, running: RunningSessions) -> Result<
     let mut command = Command::new(executable);
     command
         .args(["attach", "--create-background", MAIN_SESSION])
+        // The session server inherits the launcher environment before any client attaches.
+        .env("TERM", TERMINAL_TYPE)
         .env_remove("ZELLIJ")
         .env_remove("ZELLIJ_SESSION_NAME")
         .env_remove("ZELLIJ_PANE_ID")
