@@ -163,6 +163,9 @@ def smoke(binary, root):
         tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", "second",
              str(binary), "--config", str(cfg), "attach", "--create", "files-other")
         shown("second", "files-other")
+        # The SPC picker takes a snapshot of Zellij's published session metadata.
+        wait(lambda: any('name "files-other"' in entry.read_text()
+                         for entry in (root / "cache").rglob("session-metadata.kdl")))
         tmux("send-keys", "-t", "desktop", "C-d")
         shown("desktop", "Commands")
         tmux("send-keys", "-t", "desktop", "e", "s")

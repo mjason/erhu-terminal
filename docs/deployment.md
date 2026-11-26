@@ -1,0 +1,126 @@
+# 安装和部署 Erhu
+
+## 安装发行包
+
+Ubuntu 24.04 是首发构建基线。根据 `uname -m` 选择 `x86_64` 或 `aarch64` 包。目标机器需要 OpenSSL 3 和 zlib 的运行库。Ubuntu 24.04 对应 `libssl3t64` 和 `zlib1g`。配置服务端证书时还需要 `openssl` 命令。
+
+从同一个 GitHub Release 下载对应的 `.tar.gz` 和 `.tar.gz.sha256`。在下载目录中校验、解包并安装。这里以 ARM64 为例。
+
+```sh
+package=erhu-v0.1.0-linux-aarch64.tar.gz
+sha256sum -c "$package.sha256"
+tar -xzf "$package"
+cd "${package%.tar.gz}"
+./install.sh
+export PATH="$HOME/.local/bin:$PATH"
+erhu --version
+```
+
+默认安装到 `~/.local/bin/erhu`。需要供所有账户使用时，执行 `sudo ./install.sh --system`，安装到 `/usr/local/bin/erhu`。可通过 `command -v erhu` 检查当前命中的路径。Erhu 在会话内提供 `erhu-get`、`erhu-put` 和 `erhu-wv`。
+
+## 从源码构建
+
+在 Ubuntu 24.04 上安装编译依赖，再从仓库根目录执行。
+
+```sh
+sudo apt-get install build-essential cmake pkg-config libssl-dev libsqlite3-dev
+rustup target add wasm32-wasip1
+cargo build --release --locked -p erhu
+./install.sh
+```
+
+`cargo build` 会同时构建内嵌的 SPC 插件。`./scripts/package-release.sh` 将当前平台的构建打包到 `target/dist/`，并生成 SHA-256 校验文件。
+
+## 配置服务端授权
+
+用拥有 Erhu 会话的普通 Unix 用户运行服务。客户端通过 TLS 验证服务身份，再用共享令牌认证。持有令牌的客户端可以访问这个用户的 Erhu 会话，因此请通过受保护的渠道交付令牌，按需给远程开发开独立 Unix 账户。
+
+在源码或发行包目录中执行以下任一个命令。DNS 名或 IP 必须与客户端连接时输入的地址一致。
+
+```sh
+./deploy/setup-server.sh --dns dev.example.com
+# 如果客户端使用 IP 地址连接
+./deploy/setup-server.sh --ip 192.0.2.10
+```
+
+脚本在 `${XDG_CONFIG_HOME:-$HOME/.config}/erhu/credentials/` 下生成一年有效的自签名服务证书和一个随机 256 位令牌。目录权限为 `0700`，文件权限为 `0600`。再次运行时会保留已有凭据。
+
+| 文件 | 用途 |
+| --- | --- |
+| `server-chain.pem` | 服务端读取的证书 |
+| `server-key.pem` | 服务端私钥，留在服务器 |
+| `ca.pem` | 客户端信任的证书 |
+| `token` | 服务和获授权的客户端共用 |
+
+已有 CA 签发的证书时，可直接在同一目录放入 `server-chain.pem`（服务证书在前，随后是中间证书）和 `server-key.pem`，并用 `openssl rand -hex 32` 生成 `token`。客户端的 `--ca` 使用签发链对应的受信任根证书。自签名证书到期换发后，要先把新的 `ca.pem` 交给客户端。生产私钥和令牌请保存在该账户可读的私有目录。
+
+## 安装和管理 systemd 服务
+
+从源码或发行包目录执行。服务单元通过用户的 `~/.local/bin` 或系统的 `/usr/local/bin` 找到 `erhu`。下列命令在部署账户下运行。
+
+```sh
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+install -d -m 0755 "$config/systemd/user"
+install -m 0644 deploy/erhu.service "$config/systemd/user/erhu.service"
+systemctl --user daemon-reload
+```
+
+默认监听 `127.0.0.1:4433`。要接收远端连接，在启动前编辑 `$config/erhu/service.env`，例如加入以下一行，将示例 IP 换成服务器的 VPN 或局域网地址。网络或防火墙需要允许客户端访问 **UDP** 端口。
+
+```ini
+ERHU_LISTEN=192.0.2.10:4433
+```
+
+如设置了自定义 `XDG_CONFIG_HOME`，让登录 shell 和 systemd 用户管理器使用同一值。服务和会话应使用同一个 Unix 用户与相同的 `ZELLIJ_SOCKET_DIR`、`TMPDIR`。默认情况下保持它们未设置即可。
+
+```sh
+systemctl --user enable --now erhu.service
+systemctl --user status erhu.service
+journalctl --user -u erhu.service -f
+```
+
+修改监听地址或凭据后执行 `systemctl --user restart erhu.service`。临时停用用 `systemctl --user stop erhu.service`，关闭自启并停止用 `systemctl --user disable --now erhu.service`。需要开机启动并在退出登录后运行时，管理员可执行 `sudo loginctl enable-linger "$(id -un)"`。
+
+## 创建会话并连接
+
+先在服务端通过同一个用户运行 `erhu attach --create work`。按 `Ctrl-D`、`e`、`d` 分离并保留会话。如果需要在有登录清理策略的服务器上保留会话，可以从独立的用户作用域创建它。
+
+```sh
+systemd-run --user --scope erhu attach --create work
+```
+
+在客户端放好可信的 `ca.pem` 和 `token`，将令牌文件权限设为 `0600`。
+
+```sh
+erhu connect dev.example.com work --port 4433 --ca ./ca.pem --token-file ./token
+```
+
+## 轮换令牌、升级及回滚
+
+如果要撤销旧令牌，在服务端运行下面的命令。它会替换令牌并重启服务。随后将新令牌交付给仍需访问的客户端。
+
+```sh
+credentials="${XDG_CONFIG_HOME:-$HOME/.config}/erhu/credentials"
+(
+    umask 077
+    next=$(mktemp "$credentials/.token.XXXXXX") || exit 1
+    trap 'rm -f -- "$next"' EXIT
+    openssl rand -hex 32 > "$next" && mv -fT -- "$next" "$credentials/token"
+) && systemctl --user restart erhu.service
+```
+
+升级时先在服务端和客户端准备同一版本，执行新版包中的 `./install.sh`，再重启服务。安装器使用同目录原子替换，保留 `erhu.previous`。回滚时运行 `./install.sh "$HOME/.local/bin/erhu.previous"` 再重启。系统安装使用 `sudo ./install.sh --system /usr/local/bin/erhu.previous`。
+
+服务重启会断开远程连接，可以重跑 `erhu connect`。在独立进程中已有的终端会话由原来的会话进程持有。关闭旧会话后新建会话即可加载新版内嵌 Zellij 和插件。
+
+## 发布到 GitHub
+
+在本项目的 GitHub 仓库配置远端后，将工作区版本与计划发布的 Git 标签对齐。例如 `Cargo.toml` 中版本为 `0.1.0` 时，使用 `v0.1.0`。提交版本变更，再推送提交和标签。
+
+```sh
+git push origin main
+git tag -a v0.1.0 -m 'Erhu v0.1.0'
+git push origin v0.1.0
+```
+
+标签触发 [发布工作流](../.github/workflows/release.yml)。两个架构分别构建和跑集成测试，全部通过后创建 GitHub Release，上传压缩包、各自的校验文件和 `SHA256SUMS`。

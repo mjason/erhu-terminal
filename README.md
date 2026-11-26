@@ -68,7 +68,11 @@ plugins {
 
 可覆盖的说明键位于 [descriptions.rs](crates/erhu-spc/src/descriptions.rs)。说明的语言可按配置选择。
 
-## 启动
+## 安装和部署
+
+从源码运行 `cargo build --release --locked -p erhu` 后执行 `./install.sh`。发行包包含预编译 Erhu，也可直接运行包内的安装器。服务端的证书、令牌、systemd 安装、升级和回滚见 [安装和部署指南](docs/deployment.md)。
+
+## 前台启动
 
 先在服务端创建一个由当前用户持有的会话。
 
@@ -125,10 +129,11 @@ Swift 客户端使用 Network.framework 和 SwiftTerm，通过同一连接接收
 
 ## 版本更新
 
-Erhu 把 Zellij、默认布局和插件一起编进单个二进制。当前从选定的 Git 版本重新安装。在仓库根目录执行：
+Erhu 把 Zellij、默认布局和插件一起编进单个二进制。每次更新从选定的 Git 版本构建，或安装该版本的发行包。在仓库根目录执行：
 
 ```sh
-cargo install --path crates/erhu --locked --force
+cargo build --release --locked -p erhu
+./install.sh
 erhu --version
 ```
 
