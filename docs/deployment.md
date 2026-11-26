@@ -65,10 +65,10 @@ install -m 0644 deploy/erhu.service "$config/systemd/user/erhu.service"
 systemctl --user daemon-reload
 ```
 
-默认监听 `127.0.0.1:4433`。要接收远端连接，在启动前编辑 `$config/erhu/service.env`，例如加入以下一行，将示例 IP 换成服务器的 VPN 或局域网地址。网络或防火墙需要允许客户端访问 **UDP** 端口。
+默认监听 `127.0.0.1:28473`。要接收远端连接，在启动前编辑 `$config/erhu/service.env`，例如加入以下一行，将示例 IP 换成服务器的 VPN 或局域网地址。网络或防火墙需要允许客户端访问 **UDP** 端口。
 
 ```ini
-ERHU_LISTEN=192.0.2.10:4433
+ERHU_LISTEN=192.0.2.10:28473
 ```
 
 如设置了自定义 `XDG_CONFIG_HOME`，让登录 shell 和 systemd 用户管理器使用同一值。服务和会话应使用同一个 Unix 用户与相同的 `ZELLIJ_SOCKET_DIR`、`TMPDIR`。默认情况下保持它们未设置即可。
@@ -81,12 +81,14 @@ journalctl --user -u erhu.service -f
 
 修改监听地址或凭据后执行 `systemctl --user restart erhu.service`。临时停用用 `systemctl --user stop erhu.service`，关闭自启并停止用 `systemctl --user disable --now erhu.service`。需要开机启动并在退出登录后运行时，管理员可执行 `sudo loginctl enable-linger "$(id -un)"`。
 
+升级已有部署时，`service.env` 中的 `ERHU_LISTEN` 会覆盖新默认值。迁移端口时同步更新防火墙规则和客户端的 `--port`。新版客户端省略 `--port` 时使用 `28473`。
+
 ## 创建会话并连接
 
 服务会创建并维护 `main`。客户端带着可信的 `ca.pem` 和权限为 `0600` 的 `token` 直接连接。
 
 ```sh
-erhu connect dev.example.com --port 4433 --ca ./ca.pem --token-file ./token
+erhu connect dev.example.com --port 28473 --ca ./ca.pem --token-file ./token
 ```
 
 在 `main` 里按 `Ctrl-D`、`e`、`n` 创建并切换到新会话。要指定新会话名，可以在服务器窗格里运行 `erhu attach --create-background work`，再从 SPC 切换。按 `Ctrl-D`、`e`、`d` 分离并保留当前会话。
@@ -94,8 +96,8 @@ erhu connect dev.example.com --port 4433 --ca ./ca.pem --token-file ./token
 客户端可单独查询运行中的会话，并显式连接相应名字。
 
 ```sh
-erhu remote-ls dev.example.com --port 4433 --ca ./ca.pem --token-file ./token
-erhu connect dev.example.com work --port 4433 --ca ./ca.pem --token-file ./token
+erhu remote-ls dev.example.com --port 28473 --ca ./ca.pem --token-file ./token
+erhu connect dev.example.com work --port 28473 --ca ./ca.pem --token-file ./token
 ```
 
 `main` 不能通过 Erhu 的会话管理菜单停止或删除。若底层进程崩溃或最后一个 shell 退出，服务会重建 `main`，原先附加的客户端可重连。

@@ -81,14 +81,14 @@ plugins {
 umask 077
 mkdir -p .erhu-local
 openssl rand -hex 32 > .erhu-local/token
-erhu service --listen 0.0.0.0:4433 \
+erhu service --listen 0.0.0.0:28473 \
   --cert server-chain.pem --key server-key.pem --token-file .erhu-local/token
 ```
 
 把用于信任服务端的 CA 证书和令牌文件交给客户端。令牌授予该 Unix 用户的交互式终端访问权限。服务启动时读取令牌，轮换后重启服务。
 
 ```sh
-erhu connect server.example.com --port 4433 \
+erhu connect server.example.com --port 28473 \
   --ca ca.pem --token-file .erhu-local/token
 ```
 
@@ -99,7 +99,7 @@ erhu remote-ls server.example.com --ca ca.pem --token-file .erhu-local/token
 erhu connect server.example.com work --ca ca.pem --token-file .erhu-local/token
 ```
 
-默认监听地址是 `127.0.0.1:4433`。客户端断线时退出本次 attach，重跑 `erhu connect` 可以重新接入。跨 `erhu service` 重启保留会话时，让会话和服务分别由独立进程或服务单元托管。
+默认监听地址是 `127.0.0.1:28473`。客户端断线时退出本次 attach，重跑 `erhu connect` 可以重新接入。跨 `erhu service` 重启保留会话时，让会话和服务分别由独立进程或服务单元托管。
 
 ## 文件传输与网页预览
 

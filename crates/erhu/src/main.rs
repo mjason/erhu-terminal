@@ -18,7 +18,7 @@ fn cli() -> Command {
                 .arg(
                     Arg::new("listen")
                         .long("listen")
-                        .default_value("127.0.0.1:4433")
+                        .default_value("127.0.0.1:28473")
                         .value_parser(value_parser!(SocketAddr)),
                 )
                 .arg(file("cert", "Server certificate chain in PEM"))
@@ -65,7 +65,7 @@ fn remote_args(command: Command) -> Command {
         .arg(
             Arg::new("port")
                 .long("port")
-                .default_value("4433")
+                .default_value("28473")
                 .value_parser(value_parser!(u16).range(1..)),
         )
         .arg(file("ca", "Trusted CA certificates in PEM"))

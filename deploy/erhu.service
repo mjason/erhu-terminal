@@ -3,7 +3,7 @@ Description=Erhu QUIC remote terminal
 
 [Service]
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=ERHU_LISTEN=127.0.0.1:4433
+Environment=ERHU_LISTEN=127.0.0.1:28473
 EnvironmentFile=-%E/erhu/service.env
 ExecStart=/usr/bin/env erhu service --listen ${ERHU_LISTEN} --cert %E/erhu/credentials/server-chain.pem --key %E/erhu/credentials/server-key.pem --token-file %E/erhu/credentials/token
 UMask=0077
