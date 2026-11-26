@@ -6,7 +6,7 @@
 
 使用 QUIC 可靠字节流，默认 UDP 端口为 `28473`，TLS ALPN 为区分大小写的 ASCII `erhu/2`。客户端按连接使用的 DNS 名或 IP 校验证书 SAN，并验证可信 CA。应用认证使用 32 字节令牌。CLI 的令牌文件为 64 个十六进制字符，去除首尾空白后解码为原始字节。
 
-完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach` 连接终端或用 `ListSessions` 查询会话。附加终端后，服务端可在同一连接上主动打开额外的双向流，每条处理一个文件操作或一次网页预览。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
+完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach` 或 `AttachWithInputMethod` 连接终端，或用 `ListSessions` 查询会话。附加终端后，服务端可在同一连接上主动打开额外的双向流，每条处理一个文件操作或一次网页预览。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
 
 所有流使用相同帧头，其后紧跟 payload。
 
@@ -30,6 +30,8 @@
 | 6 | `Detach` | 客户端 → 服务端 | 空 |
 | 7 | `Exit` | 服务端 → 客户端 | 大端 Int32 退出码 |
 | 8 | `Error` | 服务端 → 客户端 | UTF-8 错误文字 |
+| 11 | `AttachWithInputMethod` | 客户端 → 服务端 | 与 `Attach` 相同，声明接收输入法事件 |
+| 12 | `InputMethod` | 服务端 → 客户端 | 1 字节操作码，接 32 字节 ASCII 十六进制作用域 ID |
 
 `Attach` 中会话名从偏移 36 开始。会话名可为零字节，代表默认会话 `main`。空会话名后可直接追加 `00` 和客户端名。非空会话名和可选客户端名各为 1～64 个 ASCII 字母、数字、连字符或下划线，首字符为字母或数字。无客户端名时省略整个后缀。客户端名在同一服务的在线连接中唯一。服务端未收到名字时分配 `client-N`。窗口维度各为 1～1000 个字符格。
 
@@ -50,6 +52,21 @@ Resize  05 00 00 00 04 00 60 00 24
 Detach  06 00 00 00 00
 Exit    07 00 00 00 04 00 00 00 00
 ```
+
+## SPC 输入法协商
+
+客户端发 `AttachWithInputMethod`（ID 11）启用功能。服务端只向打开 SPC 的那条终端流发送 `InputMethod`。普通 `Attach` 继续使用原有行为。
+
+| 操作码 | 动作 |
+| --- | --- |
+| `01` | SPC 打开。客户端记住当前输入源，临时选择自己的 ASCII 输入源 |
+| `00` | SPC 关闭。客户端按作用域 ID 恢复打开前保存的输入源 |
+
+每次打开菜单分配一个新 ID。进入子菜单沿用该 ID。执行命令后菜单关闭、按 Esc、再按一次 Ctrl-D 或点菜单外关闭时恢复。重复的 `01` 沿用首次保存的输入源，`00` 只完成匹配的作用域。收到 `Exit` 或连接终止时，也要在本地恢复仍然生效的输入源。
+
+Swift 客户端在主线程处理该帧，只对当前拥有键盘焦点的终端应用输入源变更。保存和恢复都在客户端完成。对 AppKit 文本输入上下文可以使用输入源 ID 标识用户选中的输入法。终端渲染器继续只接收 `Output` 数据。 [Apple 输入源文档](https://developer.apple.com/documentation/appkit/nstextinputcontext/selectedkeyboardinputsource)
+
+命令行客户端可用 `erhu connect … --input-method-hook /绝对路径/ime-hook` 验证流程。Erhu 调用本机脚本，传入 `ascii ID` 或 `restore ID`。脚本保存本机输入源并负责切换。嵌入的 Zellij 使用默认启用的 OSC 8 功能，将 SPC 作用域路由到正确的客户端连接。若在 Zellij 配置关闭 OSC 8，客户端可以手动切换输入法。
 
 ## 会话查询
 

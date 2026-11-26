@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use erhu_protocol::{Attach, Kind, MAX_PAYLOAD, Size};
+use erhu_protocol::{Attach, InputMethod, Kind, MAX_PAYLOAD, Size};
 use erhu_tty::{LocalTerminal, TerminalIo};
 use quinn::{Endpoint, RecvStream, SendStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -24,6 +24,7 @@ pub struct Connect {
     pub session: String,
     pub name: Option<String>,
     pub files: files::ClientOptions,
+    pub input_method_hook: Option<PathBuf>,
 }
 
 pub async fn connect(config: Connect) -> Result<i32> {
@@ -41,7 +42,8 @@ pub async fn connect(config: Connect) -> Result<i32> {
         session: &config.session,
         client: config.name.as_deref(),
     };
-    stream::send(&mut send, Kind::Attach, &request.encode()?).await?;
+    let mut input_method = crate::input_method::Hook::new(config.input_method_hook);
+    stream::send(&mut send, input_method.attach_kind(), &request.encode()?).await?;
     let mut payload = [0; MAX_PAYLOAD];
     match timeout(
         Duration::from_secs(15),
@@ -57,20 +59,25 @@ pub async fn connect(config: Connect) -> Result<i32> {
         _ => bail!("expected attach response"),
     }
 
-    let output = receive_output(&mut recv, &terminal.io);
-    tokio::pin!(output);
     let mut file_tasks = JoinSet::new();
     file_tasks.spawn(async move { files::listen(&connection, config.files).await });
-    tokio::select! {
-        result = send_input(&mut send, &terminal.io, &mut resize) => {
-            result?;
-            timeout(Duration::from_secs(15), &mut output).await?
+    let result = async {
+        let output = receive_output(&mut recv, &terminal.io, &mut input_method);
+        tokio::pin!(output);
+        tokio::select! {
+            result = send_input(&mut send, &terminal.io, &mut resize) => {
+                result?;
+                timeout(Duration::from_secs(15), &mut output).await?
+            }
+            result = &mut output => result,
+            _ = terminate.recv() => Ok(143),
+            _ = interrupt.recv() => Ok(130),
+            _ = hangup.recv() => Ok(129),
         }
-        result = &mut output => result,
-        _ = terminate.recv() => Ok(143),
-        _ = interrupt.recv() => Ok(130),
-        _ = hangup.recv() => Ok(129),
     }
+    .await;
+    input_method.restore().await;
+    result
 }
 
 pub async fn list_sessions(config: Remote) -> Result<SessionList> {
@@ -158,11 +165,16 @@ async fn send_input(
     }
 }
 
-async fn receive_output(recv: &mut RecvStream, terminal: &TerminalIo) -> Result<i32> {
+async fn receive_output(
+    recv: &mut RecvStream,
+    terminal: &TerminalIo,
+    input_method: &mut crate::input_method::Hook,
+) -> Result<i32> {
     let mut payload = [0; MAX_PAYLOAD];
     loop {
         match stream::receive(recv, &mut payload).await? {
             (Kind::Output, bytes) => terminal.write_all(bytes).await?,
+            (Kind::InputMethod, bytes) => input_method.handle(InputMethod::decode(bytes)?).await,
             (Kind::Exit, &[a, b, c, d]) => return Ok(i32::from_be_bytes([a, b, c, d])),
             (Kind::Error, message) => bail!("{}", String::from_utf8_lossy(message)),
             _ => bail!("unexpected server frame"),

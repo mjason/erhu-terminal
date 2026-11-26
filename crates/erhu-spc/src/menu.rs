@@ -4,6 +4,7 @@ use erhu_protocol::MAIN_SESSION;
 use zellij_tile::prelude::{actions::Action, *};
 
 use crate::descriptions::{Description, Descriptions};
+use crate::input_method::InputMethod;
 use crate::sizes::{WIDTH, height};
 use crate::tui;
 
@@ -27,6 +28,7 @@ struct SpaceMenu {
     descriptions: Descriptions,
     popup_height: usize,
     rendered: Option<(tui::Layout, Vec<Command>)>,
+    input_method: InputMethod,
 }
 
 register_plugin!(SpaceMenu);
@@ -50,7 +52,12 @@ impl ZellijPlugin for SpaceMenu {
             EventType::Timer,
             EventType::TabUpdate,
             EventType::PaneUpdate,
+            EventType::RunCommandResult,
+            EventType::BeforeClose,
         ]);
+        if self.from_spc {
+            self.input_method.open();
+        }
     }
 
     fn update(&mut self, event: Event) -> bool {
@@ -79,6 +86,13 @@ impl ZellijPlugin for SpaceMenu {
             Event::Key(key) if key.has_no_modifiers() => self.key(key.bare_key),
             Event::Mouse(mouse) => self.mouse(mouse),
             Event::Timer(_) => self.refresh_session_page(),
+            Event::RunCommandResult(code, _, _, context) => {
+                self.input_method.register(code, &context)
+            }
+            Event::BeforeClose => {
+                self.input_method.close();
+                false
+            }
             _ => false,
         }
     }
@@ -131,7 +145,7 @@ impl ZellijPlugin for SpaceMenu {
                 selected,
             ),
         };
-        print!("{output}");
+        print!("{}", self.input_method.mark(output));
         self.rendered = Some((layout, entries.iter().map(|entry| entry.command).collect()));
     }
 }
@@ -241,6 +255,7 @@ impl SpaceMenu {
                 true
             }
             Command::FocusSession(index) => {
+                self.input_method.close();
                 if let Some((name, false)) = self.sessions.get(index) {
                     switch_session(Some(name));
                 }
@@ -248,6 +263,7 @@ impl SpaceMenu {
                 false
             }
             Command::OpenManagedSession(index) => {
+                self.input_method.close();
                 if let Some(session) = self.managed_sessions.get(index)
                     && !session.current
                 {
@@ -286,6 +302,8 @@ impl SpaceMenu {
                 true
             }
             command => {
+                // A switch or detach can move the client away before Zellij unloads this popup.
+                self.input_method.close();
                 command.run(&self.tabs);
                 close_self();
                 false
@@ -350,7 +368,8 @@ impl SpaceMenu {
         }
     }
 
-    fn close(&self) {
+    fn close(&mut self) {
+        self.input_method.close();
         if self.standalone {
             quit_zellij();
         } else {

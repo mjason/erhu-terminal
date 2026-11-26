@@ -7,6 +7,8 @@ pub const MAX_PAYLOAD: usize = 16 * 1024;
 pub const TOKEN_LEN: usize = 32;
 pub const HEADER_LEN: usize = 5;
 pub const MAIN_SESSION: &str = "main";
+pub const INPUT_METHOD_SCOPE_LEN: usize = 32;
+pub const INPUT_METHOD_MARKER: &str = "\x1b]8;;erhu-ime:";
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,6 +23,8 @@ pub enum Kind {
     Error = 8,
     ListSessions = 9,
     SessionList = 10,
+    AttachWithInputMethod = 11,
+    InputMethod = 12,
 }
 
 impl TryFrom<u8> for Kind {
@@ -38,8 +42,40 @@ impl TryFrom<u8> for Kind {
             8 => Ok(Self::Error),
             9 => Ok(Self::ListSessions),
             10 => Ok(Self::SessionList),
+            11 => Ok(Self::AttachWithInputMethod),
+            12 => Ok(Self::InputMethod),
             _ => Err(invalid("unknown frame type")),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InputMethod {
+    pub ascii: bool,
+    pub scope: [u8; INPUT_METHOD_SCOPE_LEN],
+}
+
+impl InputMethod {
+    pub fn encode(self) -> [u8; INPUT_METHOD_SCOPE_LEN + 1] {
+        let mut payload = [0; INPUT_METHOD_SCOPE_LEN + 1];
+        payload[0] = self.ascii.into();
+        payload[1..].copy_from_slice(&self.scope);
+        payload
+    }
+
+    pub fn decode(payload: &[u8]) -> io::Result<Self> {
+        let (mode, scope) = payload
+            .split_first()
+            .ok_or_else(|| invalid("empty input method event"))?;
+        if !matches!(mode, 0 | 1) || !scope.iter().all(u8::is_ascii_hexdigit) {
+            return Err(invalid("invalid input method event"));
+        }
+        Ok(Self {
+            ascii: *mode == 1,
+            scope: scope
+                .try_into()
+                .map_err(|_| invalid("invalid input method scope"))?,
+        })
     }
 }
 

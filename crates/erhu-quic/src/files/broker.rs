@@ -11,6 +11,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use super::wire::{self, Request};
+use crate::input_method::{Registry, SIGNAL};
 
 #[derive(Clone, Default)]
 pub struct Hub(Arc<Mutex<Clients>>);
@@ -105,18 +106,27 @@ impl Hub {
         }
     }
 
-    pub async fn relay(&self, mut socket: UnixStream) -> Result<()> {
+    pub async fn relay(&self, mut socket: UnixStream, input_methods: &Registry) -> Result<()> {
+        let mut buffer = [0; erhu_protocol::MAX_PAYLOAD];
         let result = timeout(Duration::from_secs(10), async {
-            let request: Request = wire::receive_json(&mut socket, wire::REQUEST).await?;
+            let (kind, bytes) = wire::read(&mut socket, &mut buffer).await?;
+            if kind == SIGNAL {
+                input_methods.update(erhu_protocol::InputMethod::decode(bytes)?)?;
+                wire::write(&mut socket, wire::DONE, &[]).await?;
+                return Ok(None);
+            }
+            ensure!(kind == wire::REQUEST, "unexpected local request {kind}");
+            let request: Request = serde_json::from_slice(bytes)?;
             let (mut send, recv) = self.target(&request).await?.open_bi().await?;
             wire::send_json(&mut send, wire::OFFER, &request.offer).await?;
-            Ok::<_, anyhow::Error>((send, recv))
+            Ok::<_, anyhow::Error>(Some((send, recv)))
         })
         .await
         .map_err(anyhow::Error::from)
         .and_then(|result| result);
         let (mut send, mut recv) = match result {
-            Ok(streams) => streams,
+            Ok(Some(streams)) => streams,
+            Ok(None) => return Ok(()),
             Err(error) => {
                 wire::error(&mut socket, &error).await;
                 return Ok(());

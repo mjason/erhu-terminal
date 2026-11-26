@@ -2,7 +2,7 @@ pub(crate) mod broker;
 mod preview;
 pub(crate) mod runtime;
 mod tree;
-mod wire;
+pub(crate) mod wire;
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;

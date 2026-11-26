@@ -6,6 +6,8 @@ mod sizes;
 mod tui;
 
 #[cfg(target_os = "wasi")]
+mod input_method;
+#[cfg(target_os = "wasi")]
 mod menu;
 
 fn main() {

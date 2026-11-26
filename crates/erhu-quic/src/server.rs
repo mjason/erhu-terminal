@@ -1,21 +1,24 @@
 use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use erhu_protocol::{Attach, Kind, MAX_PAYLOAD, Size, TOKEN_LEN};
+use erhu_protocol::{Attach, InputMethod, Kind, MAX_PAYLOAD, Size, TOKEN_LEN};
 use erhu_tty::{TerminalIo, spawn_pty};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use subtle::ConstantTimeEq;
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::{
     TERMINAL_TYPE,
     files::{broker::Hub, runtime::Socket},
+    input_method::{MarkerFilter, Registry, Scope},
     read_token,
     sessions::{self, RunningSessions},
     stream, tls,
@@ -38,6 +41,7 @@ pub async fn serve(config: Service, executable: PathBuf, running: RunningSession
     let mut transfers = JoinSet::new();
     let socket = Socket::bind()?;
     let hub = Hub::default();
+    let input_methods = Arc::new(Registry::default());
     sessions::ensure_main(&executable, running).await?;
     let monitor = sessions::monitor_main(&executable, running);
     tokio::pin!(monitor);
@@ -63,7 +67,8 @@ pub async fn serve(config: Service, executable: PathBuf, running: RunningSession
             local = socket.listener.accept(), if transfers.len() < 64 => {
                 let (stream, _) = local?;
                 let hub = hub.clone();
-                transfers.spawn(async move { hub.relay(stream).await });
+                let input_methods = input_methods.clone();
+                transfers.spawn(async move { hub.relay(stream, &input_methods).await });
             }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
@@ -73,9 +78,10 @@ pub async fn serve(config: Service, executable: PathBuf, running: RunningSession
                 }
                 let executable = executable.clone();
                 let hub = hub.clone();
+                let input_methods = input_methods.clone();
                 connections.spawn(async move {
                     let connection = timeout(Duration::from_secs(10), incoming).await??;
-                    handle(connection, &token, &executable, hub, running).await
+                    handle(connection, &token, &executable, hub, running, &input_methods).await
                 });
             }
         }
@@ -93,6 +99,7 @@ async fn handle(
     executable: &Path,
     hub: Hub,
     running: RunningSessions,
+    input_methods: &Registry,
 ) -> Result<()> {
     let (mut send, mut recv) = timeout(Duration::from_secs(10), connection.accept_bi()).await??;
     let mut payload = [0; MAX_PAYLOAD];
@@ -125,7 +132,11 @@ async fn handle(
     }
     let request = Attach::decode(bytes);
     let request = match (kind, request) {
-        (Kind::Attach, Ok(request)) if bool::from(token.ct_eq(request.token)) => request,
+        (Kind::Attach | Kind::AttachWithInputMethod, Ok(request))
+            if bool::from(token.ct_eq(request.token)) =>
+        {
+            request
+        }
         _ => {
             stream::send(&mut send, Kind::Error, b"attach rejected").await?;
             return finish(&mut send).await;
@@ -173,7 +184,8 @@ async fn handle(
     let detached = {
         // Keep the writer alive across a graceful detach. Cancelling a partial
         // frame and then writing Exit would corrupt the stream.
-        let outbound = send_output(&mut send, &pty);
+        let ime = (kind == Kind::AttachWithInputMethod).then_some(input_methods);
+        let outbound = send_output(&mut send, &pty, ime);
         tokio::pin!(outbound);
         tokio::select! {
             inbound = receive_input(&mut recv, &pty) => {
@@ -218,18 +230,76 @@ async fn receive_input(recv: &mut RecvStream, pty: &TerminalIo) -> Result<()> {
     }
 }
 
-async fn send_output(send: &mut SendStream, pty: &TerminalIo) -> Result<()> {
+async fn send_output(
+    send: &mut SendStream,
+    pty: &TerminalIo,
+    input_methods: Option<&Registry>,
+) -> Result<()> {
     let mut payload = [0; MAX_PAYLOAD];
+    let mut filter = MarkerFilter::default();
+    let mut active = None::<(Scope, oneshot::Receiver<()>)>;
     loop {
-        match pty.read(&mut payload).await {
+        let read = tokio::select! {
+            _ = scope_closed(&mut active) => {
+                restore_input_method(send, &mut active).await?;
+                continue;
+            }
+            read = pty.read(&mut payload) => read,
+        };
+        match read {
             Ok(0) => break,
             // Linux reports EIO after the last slave descriptor closes.
             Err(error) if error.raw_os_error() == Some(erhu_tty::PTY_HANGUP) => break,
             Err(error) => return Err(error.into()),
-            Ok(len) => stream::send(send, Kind::Output, &payload[..len]).await?,
+            Ok(len) => {
+                let (output, scopes) = filter.feed(&payload[..len]);
+                for scope in scopes {
+                    if let Some(receiver) =
+                        input_methods.and_then(|registry| registry.claim(&scope))
+                    {
+                        restore_input_method(send, &mut active).await?;
+                        send_input_method(send, true, scope).await?;
+                        active = Some((scope, receiver));
+                    }
+                }
+                for chunk in output.chunks(MAX_PAYLOAD) {
+                    stream::send(send, Kind::Output, chunk).await?;
+                }
+            }
         }
     }
+    let tail = filter.finish();
+    if !tail.is_empty() {
+        stream::send(send, Kind::Output, &tail).await?;
+    }
+    restore_input_method(send, &mut active).await
+}
+
+async fn scope_closed(active: &mut Option<(Scope, oneshot::Receiver<()>)>) {
+    if let Some((_, receiver)) = active {
+        let _ = receiver.await;
+    } else {
+        std::future::pending().await
+    }
+}
+
+async fn restore_input_method(
+    send: &mut SendStream,
+    active: &mut Option<(Scope, oneshot::Receiver<()>)>,
+) -> Result<()> {
+    if let Some((scope, _)) = active.take() {
+        send_input_method(send, false, scope).await?;
+    }
     Ok(())
+}
+
+async fn send_input_method(send: &mut SendStream, ascii: bool, scope: Scope) -> Result<()> {
+    stream::send(
+        send,
+        Kind::InputMethod,
+        &InputMethod { ascii, scope }.encode(),
+    )
+    .await
 }
 
 async fn finish(send: &mut SendStream) -> Result<()> {

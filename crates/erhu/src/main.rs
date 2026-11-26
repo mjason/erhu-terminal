@@ -51,6 +51,10 @@ fn cli() -> Command {
                 .arg(flag(
                     "open-preview",
                     "Open authorized previews in the local browser",
+                ))
+                .arg(optional_path(
+                    "input-method-hook",
+                    "Run a local hook for SPC input method changes",
                 )),
         )
 }
@@ -106,6 +110,7 @@ fn main() -> ExitCode {
             run_remote(&command, args)
         }
         Some("__file") => shell_file(args),
+        Some("__input-method") => input_method_signal(args),
         Some("sessions") => {
             let _ = cli().get_matches();
             open_sessions()
@@ -129,6 +134,24 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn input_method_signal(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<i32> {
+    let state = args.next();
+    let ascii = match state.as_deref().and_then(OsStr::to_str) {
+        Some("ascii") => true,
+        Some("restore") => false,
+        _ => anyhow::bail!("invalid input method state"),
+    };
+    let scope = args
+        .next()
+        .and_then(|scope| scope.into_string().ok())
+        .ok_or_else(|| anyhow::anyhow!("missing input method scope"))?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(erhu_quic::input_method::signal(ascii, &scope))?;
+    Ok(0)
 }
 
 #[cfg(feature = "embedded-zellij")]
@@ -178,6 +201,7 @@ fn run_remote(command: &str, mut args: ArgMatches) -> Result<i32> {
                     remote: remote_connection(&mut args),
                     session: required(&mut args, "session"),
                     name: args.remove_one("name"),
+                    input_method_hook: args.remove_one("input-method-hook"),
                     files: erhu_quic::files::ClientOptions {
                         receive_dir: args.remove_one("receive-dir"),
                         upload: args.remove_one("upload"),

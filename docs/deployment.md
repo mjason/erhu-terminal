@@ -7,7 +7,7 @@ Ubuntu 24.04 是首发构建基线。根据 `uname -m` 选择 `x86_64` 或 `aarc
 从同一个 GitHub Release 下载对应的 `.tar.gz` 和 `.tar.gz.sha256`。在下载目录中校验、解包并安装。这里以 ARM64 为例。
 
 ```sh
-package=erhu-v0.1.0-linux-aarch64.tar.gz
+package=erhu-v0.1.1-linux-aarch64.tar.gz
 sha256sum -c "$package.sha256"
 tar -xzf "$package"
 cd "${package%.tar.gz}"
@@ -122,12 +122,12 @@ Erhu 的 systemd 用户单元使用 `KillMode=control-group`。停止或重启�
 
 ## 发布到 GitHub
 
-在本项目的 GitHub 仓库配置远端后，将工作区版本与计划发布的 Git 标签对齐。例如 `Cargo.toml` 中版本为 `0.1.0` 时，使用 `v0.1.0`。提交版本变更，再推送提交和标签。
+在本项目的 GitHub 仓库配置远端后，将工作区版本与计划发布的 Git 标签对齐。例如 `Cargo.toml` 中版本为 `0.1.1` 时，使用 `v0.1.1`。提交版本变更，再推送提交和标签。
 
 ```sh
 git push origin main
-git tag -a v0.1.0 -m 'Erhu v0.1.0'
-git push origin v0.1.0
+git tag -a v0.1.1 -m 'Erhu v0.1.1'
+git push origin v0.1.1
 ```
 
 标签触发 [发布工作流](../.github/workflows/release.yml)。两个架构分别构建和跑集成测试，全部通过后创建 GitHub Release，上传压缩包、各自的校验文件和 `SHA256SUMS`。

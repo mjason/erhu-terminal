@@ -125,8 +125,42 @@ def smoke(binary, root):
         main_socket = wait(lambda: find_main_socket(previous_pid))
         wait(lambda: remote_sessions() == ["main"])
 
-        tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", "default", str(binary),
-             "connect", "127.0.0.1", *remote_args, "--token-file", str(root / "token"))
+        def connect_with_hook(client):
+            hook = root / f"{client}-ime"
+            hook.write_text('#!/bin/sh\nprintf "%s %s\\n" "$1" "$2" >> "$0.events"\n')
+            hook.chmod(0o700)
+            tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", client, str(binary),
+                 "connect", "127.0.0.1", *remote_args, "--token-file", str(root / "token"),
+                 "--input-method-hook", str(hook))
+            wait(lambda: re.search(r"SPC\s+main\b", capture(client)))
+
+        def ime_events(client):
+            path = root / f"{client}-ime.events"
+            return path.read_text().splitlines() if path.exists() else []
+
+        connect_with_hook("default")
+        connect_with_hook("observer")
+        tmux("send-keys", "-t", "default", "C-d")
+        shown("default", "Commands")
+        first = wait(lambda: next(iter(ime_events("default")), None))
+        assert first.startswith("ascii ") and ime_events("observer") == []
+        tmux("send-keys", "-t", "observer", "C-d")
+        shown("observer", "Commands")
+        second = wait(lambda: next(iter(ime_events("observer")), None))
+        assert second.startswith("ascii ") and first != second
+        assert ime_events("default") == [first]
+        tmux("send-keys", "-t", "default", "Escape")
+        wait(lambda: ime_events("default") == [first, first.replace("ascii", "restore", 1)])
+        assert ime_events("observer") == [second]
+        tmux("send-keys", "-t", "observer", "-l", "\x1b[<0;2;2M\x1b[<0;2;2m")
+        wait(lambda: ime_events("observer") == [second, second.replace("ascii", "restore", 1)])
+        tmux("send-keys", "-t", "observer", "C-d")
+        wait(lambda: len(ime_events("observer")) == 3)
+        observer_pid = int(tmux("display-message", "-p", "-t", "observer", "#{pane_pid}"))
+        os.kill(observer_pid, signal.SIGTERM)
+        wait(lambda: len(ime_events("observer")) == 4)
+        assert ime_events("observer")[-1] == ime_events("observer")[-2].replace("ascii", "restore", 1)
+
         wait(lambda: re.search(r"SPC\s+main\b", capture("default")))
         shell(r"""printf 'ERHU_TERM=%s\n' "$TERM" """, "default")
         reported_term = wait(lambda: re.search(r"^ERHU_TERM=(.*)$", capture("default"), re.MULTILINE))
@@ -141,14 +175,19 @@ def smoke(binary, root):
         shown("default", "Commands")
         tmux("send-keys", "-t", "default", "e", "m")
         shown("default", "Managed  ·  main")
+        wait(lambda: len(ime_events("default")) == 3)
         tmux("send-keys", "-t", "default", "x")
         shown("default", "cannot be stopped")
+        assert len(ime_events("default")) == 3
         tmux("send-keys", "-t", "default", "Escape")
         wait(lambda: "Manage sessions" not in capture("default"))
+        wait(lambda: len(ime_events("default")) == 4)
         tmux("send-keys", "-t", "default", "C-d")
         shown("default", "Commands")
         tmux("send-keys", "-t", "default", "e", "n")
         created = wait(lambda: next((name for name in remote_sessions() if name != "main"), None))
+        wait(lambda: len(ime_events("default")) == 6)
+        assert ime_events("default")[-1] == ime_events("default")[-2].replace("ascii", "restore", 1)
         tmux("kill-session", "-t", "default")
 
         tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", "host", str(binary),
@@ -244,9 +283,9 @@ def smoke(binary, root):
         downloaded = root / "receive" / "after-switch.txt"
         wait(downloaded.is_file)
         assert downloaded.read_text() == "routed to switched session"
-        print("Default session, crash recovery, SPC creation, authenticated listing and file routing passed")
+        print("SPC input method lifecycle, session recovery, authenticated listing and file routing passed")
     except Exception:
-        for client in ("default", "host", "desktop", "phone", "second"):
+        for client in ("default", "observer", "host", "desktop", "phone", "second"):
             print(f"{client}:\n{capture(client)}", file=sys.stderr)
         if server is not None:
             server.terminate()
