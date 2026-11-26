@@ -4,8 +4,12 @@ show_setup_screen false
 show_startup_tips false
 show_release_notes false
 
+plugins {
+    erhu-spc location="zellij:erhu-spc"
+}
+
 load_plugins {
-    "zellij:erhu-spc"
+    "erhu-spc"
 }
 
 keybinds preset="unlock-first" unlock="Ctrl d" {
@@ -17,7 +21,7 @@ keybinds preset="unlock-first" unlock="Ctrl d" {
         bind "k" "Up" { MoveFocus "Up"; }
         bind "l" "Right" { MoveFocus "Right"; }
         bind "Space" {
-            MessagePlugin "zellij:erhu-spc" {
+            MessagePlugin "erhu-spc" {
                 name "bind-space"
             }
         }

@@ -12,5 +12,9 @@ name = "erhu_spc"
 path = "src/main.rs"
 required-features = ["wasm-plugin"]
 
+[dependencies]
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
+
 [target.'cfg(target_os = "wasi")'.dependencies]
 zellij-tile.workspace = true

@@ -38,7 +38,20 @@ cargo fmt --all --check
 | `SPC t n` / `SPC t t` | 创建 tab / 从实时 tab 列表中切换 |
 | `SPC s d` | 从会话分离 |
 
-`Space` 菜单出现后，可以直接按显示的快捷键，也可以用 `j/k` 或方向键选择后按 `Enter`。按 `Backspace` 返回上一级，按 `Esc` 或 `Space` 关闭菜单并回到普通模式。
+`Space` 菜单在终端右下角打开，底部显示当前选中操作的说明。可以直接按显示的快捷键、用鼠标选择，或用 `j/k` 和方向键移动后按 `Enter`。按 `Backspace` 或左方向键返回上一级，按 `Esc` 或 `Space` 关闭菜单。
+
+菜单标签和键位提示使用英文。说明文字支持通过 Zellij 插件配置覆盖，缺省时显示英文。例如在 Erhu 的 `config.kdl` 中加入：
+
+```kdl
+plugins {
+    erhu-spc location="zellij:erhu-spc" {
+        description.panes "管理分屏和终端窗格。"
+        description.split-right "在当前窗格右侧打开新终端。"
+    }
+}
+```
+
+可覆盖的说明键位于 [descriptions.rs](crates/erhu-spc/src/descriptions.rs)。说明的语言可按配置选择。
 
 ## 启动
 
