@@ -1,6 +1,8 @@
 #[cfg(any(target_os = "wasi", test))]
 mod descriptions;
 #[cfg(any(target_os = "wasi", test))]
+mod sizes;
+#[cfg(any(target_os = "wasi", test))]
 mod tui;
 
 #[cfg(target_os = "wasi")]

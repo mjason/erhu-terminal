@@ -46,9 +46,14 @@ fn main() {
         "could not build the Space menu plugin for {WASM_TARGET}. Install the target with `rustup target add {WASM_TARGET}`."
     );
 
-    let plugin = target_dir
-        .join(WASM_TARGET)
-        .join("release")
-        .join("erhu_spc.wasm");
-    println!("cargo:rustc-env=ERHU_SPC_WASM={}", plugin.display());
+    let release = target_dir.join(WASM_TARGET).join("release");
+    for (variable, file) in [
+        ("ERHU_SPC_WASM", "erhu_spc.wasm"),
+        ("ERHU_SPC_LAUNCHER_WASM", "erhu_spc_launcher.wasm"),
+    ] {
+        println!(
+            "cargo:rustc-env={variable}={}",
+            release.join(file).display()
+        );
+    }
 }

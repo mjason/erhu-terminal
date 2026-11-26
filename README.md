@@ -24,21 +24,26 @@ cargo fmt --all --check
 
 一个工作区共用 Cargo 的依赖缓存和默认 target 目录。开发 profile 为工作区保留行号，关闭依赖的调试信息。Cargo 仍需解析可选依赖，所以首次运行 fast 命令也需要访问 crates.io 或具备完整 registry 缓存。
 
-## Vim 风格操作和 Space 菜单
+## Erhu 主题和 SPC 菜单
 
-会话启动时进入终端输入模式。**按一次 `Ctrl-d` 立即进入普通模式，400 毫秒内再按一次直接打开 Space 菜单**。两次之间的其他输入会打断手势。也可以在普通模式按 `Space` 打开菜单。Erhu 在终端输入模式会接管 `Ctrl-d`，pane 里的程序因此收不到原本的 `Ctrl-d`（例如 shell 的 EOF）。
+新会话默认使用 Erhu 深色主题。底部的 zjstatus 状态栏左侧显示标签页，中间显示会话名，右侧提示 SPC 快捷键。屏幕空间不足时优先保留快捷键提示。可在 [config.kdl](crates/erhu/assets/config.kdl) 调整 Zellij 色板，在 [layout.kdl](crates/erhu/assets/layout.kdl) 调整状态栏布局。程序内嵌 [zjstatus v0.25.0](https://github.com/dj95/zjstatus/releases/tag/v0.25.0) 的官方 WASM，安装后可离线启动。上游 [MIT 许可证](crates/erhu/assets/vendor/zjstatus.LICENSE) 随源码提供。
 
-在普通模式里用 `h`、`j`、`k`、`l` 移动 pane 焦点。按 `i` 或 `Esc` 回到终端输入。
+**按一次 `Ctrl-D` 打开右下角的 SPC 菜单**。默认的 Erhu 快捷键都从此进入。菜单关闭后，按键继续传给终端程序。默认绑定占用 `Ctrl-D`，包括 shell 原本用来输入 EOF 的场景。下表中的 `SPC` 指这次 `Ctrl-D`。
 
 | 按键 | 操作 |
 | --- | --- |
-| `SPC w s` / `SPC w v` | 向下 / 向右分屏 |
-| `SPC w w` | 列出当前 tab 的终端 pane，并跳转到所选 pane |
+| `SPC s` / `SPC v` | 向下 / 向右分屏 |
+| `SPC p` / `SPC t` | 从列表切换窗格 / 标签页 |
+| `SPC n` | 创建标签页 |
+| `SPC w m h/j/k/l` | 将焦点移到左 / 下 / 上 / 右侧 pane |
+| `SPC w r g` / `SPC w r s` | 放大 / 缩小当前 pane |
 | `SPC w f` / `SPC w x` | 切换当前 pane 的全屏状态 / 关闭当前 pane |
-| `SPC t n` / `SPC t t` | 创建 tab / 从实时 tab 列表中切换 |
-| `SPC s d` | 从会话分离 |
+| `SPC w a` | 显示或隐藏浮动 pane |
+| `SPC e d` | 从会话分离 |
 
-`Space` 菜单在终端右下角打开，底部显示当前选中操作的说明。可以直接按显示的快捷键、用鼠标选择，或用 `j/k` 和方向键移动后按 `Enter`。按 `Backspace` 或左方向键返回上一级，按 `Esc` 或 `Space` 关闭菜单。
+分离后可用同名重新连接，运行中的程序和窗格都保留。退出最后一个终端会结束会话。Erhu 默认关闭布局自动保存，同名新会话按默认布局启动。旧版本已有的快照仍可能在 `erhu list-sessions` 中显示为 `EXITED`，可以用 `erhu delete-session <会话名>` 清理对应的旧快照。
+
+菜单底部显示当前选中操作的说明。可以按显示的快捷键、用鼠标选择，或用上下方向键移动后按 `Enter`。在方向焦点子菜单里，`h/j/k/l` 直接执行操作。按 `Backspace` 或左方向键返回上一级，按 `Esc`、`Space` 或再按一次 `Ctrl-D` 关闭菜单。
 
 菜单标签和键位提示使用英文。说明文字支持通过 Zellij 插件配置覆盖，缺省时显示英文。例如在 Erhu 的 `config.kdl` 中加入：
 

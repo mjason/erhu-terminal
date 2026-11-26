@@ -12,6 +12,11 @@ name = "erhu_spc"
 path = "src/main.rs"
 required-features = ["wasm-plugin"]
 
+[[bin]]
+name = "erhu_spc_launcher"
+path = "src/launcher_main.rs"
+required-features = ["wasm-plugin"]
+
 [dependencies]
 unicode-segmentation = "1.13"
 unicode-width = "0.2"

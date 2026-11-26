@@ -1,18 +1,17 @@
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
 use zellij_tile::prelude::{actions::Action, *};
 
 use crate::descriptions::{Description, Descriptions};
+use crate::sizes::{WIDTH, height};
 use crate::tui;
 
-const PLUGIN_ALIAS: &str = "erhu-spc";
-const PLUGIN: &str = "zellij:erhu-spc";
-const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(400);
+fn spc_key() -> KeyWithModifier {
+    KeyWithModifier::new(BareKey::Char('d')).with_ctrl_modifier()
+}
 
 #[derive(Default)]
 struct SpaceMenu {
-    popup: bool,
     page: Page,
     selected: usize,
     tabs: Vec<TabInfo>,
@@ -20,57 +19,24 @@ struct SpaceMenu {
     descriptions: Descriptions,
     popup_height: usize,
     rendered: Option<(tui::Layout, Vec<Command>)>,
-    input_events: u64,
-    pending_ctrl_d: Option<(Instant, u64)>,
 }
 
 register_plugin!(SpaceMenu);
 
 impl ZellijPlugin for SpaceMenu {
     fn load(&mut self, configuration: BTreeMap<String, String>) {
-        self.popup = configuration
-            .get("popup")
-            .is_some_and(|value| value == "true");
         self.descriptions = Descriptions::from_configuration(configuration);
-        if self.popup {
-            self.popup_height = tui::height(self.entries().len());
-            subscribe(&[
-                EventType::Key,
-                EventType::Mouse,
-                EventType::TabUpdate,
-                EventType::PaneUpdate,
-            ]);
-        } else {
-            // Read this client's config after the launcher is registered.
-            subscribe(&[EventType::Timer, EventType::InputReceived]);
-            set_timeout(0.0);
-        }
-    }
-
-    fn pipe(&mut self, message: PipeMessage) -> bool {
-        if self.popup || message.source != PipeSource::Keybind {
-            return false;
-        }
-        if message.name == "bind-space" {
-            configure_client_bindings();
-        } else if message.name == "ctrl-d" {
-            self.ctrl_d();
-        } else if message.name == "open" {
-            self.open_space_menu();
-        }
-        false
+        self.popup_height = height(self.entries().len());
+        subscribe(&[
+            EventType::Key,
+            EventType::Mouse,
+            EventType::TabUpdate,
+            EventType::PaneUpdate,
+        ]);
     }
 
     fn update(&mut self, event: Event) -> bool {
         match event {
-            Event::Timer(_) if !self.popup => {
-                configure_client_bindings();
-                false
-            }
-            Event::InputReceived => {
-                self.input_events = self.input_events.wrapping_add(1);
-                false
-            }
             Event::TabUpdate(tabs) => {
                 self.tabs = tabs;
                 let visible = matches!(self.page, Page::TabsList | Page::PanesList);
@@ -87,6 +53,10 @@ impl ZellijPlugin for SpaceMenu {
                 } else {
                     false
                 }
+            }
+            Event::Key(key) if key == spc_key() => {
+                close_self();
+                false
             }
             Event::Key(key) if key.has_no_modifiers() => self.key(key.bare_key),
             Event::Mouse(mouse) => self.mouse(mouse),
@@ -125,73 +95,14 @@ impl ZellijPlugin for SpaceMenu {
     }
 }
 
-fn configure_client_bindings() {
-    // A URL-addressed pipe reaches every client instance of the launcher.
-    // Address its ID to route it to the client that pressed Space.
-    let space = KeyWithModifier::new(BareKey::Char(' '));
-    // Recognize our binding and leave user overrides intact.
-    let keybindings = read_config().keybindings;
-    if keybindings.is_empty() {
-        return;
-    }
-    let is_erhu_bind = keybindings.iter().any(|entry| {
-        entry.mode == InputMode::Normal
-            && entry.key == space
-            && matches!(entry.actions.as_slice(), [action]
-                if [PLUGIN_ALIAS, PLUGIN].iter().any(|name| action.starts_with(&format!(r#"MessagePlugin "{name}""#)))
-                    && action.contains(r#"name "bind-space""#))
-    });
-    let plugin_id = get_plugin_ids().plugin_id;
-    let mut bindings = String::new();
-    if is_erhu_bind {
-        bindings.push_str(&format!(
-            r#"normal {{ bind "Space" {{ MessagePluginId {plugin_id} {{ name "open"; }}; }}; }};"#
-        ));
-    }
-    let ctrl_d = KeyWithModifier::new(BareKey::Char('d')).with_ctrl_modifier();
-    for (mode, name) in [(InputMode::Locked, "locked"), (InputMode::Normal, "normal")] {
-        let uses_default = keybindings.iter().any(|entry| {
-            entry.mode == mode
-                && entry.key == ctrl_d
-                && matches!(entry.actions.as_slice(), [action]
-                    if action.trim_end_matches(';').eq_ignore_ascii_case(r#"SwitchToMode "Normal""#))
-        });
-        if uses_default {
-            bindings.push_str(&format!(
-                r#"{name} {{ bind "Ctrl d" {{ MessagePluginId {plugin_id} {{ name "ctrl-d"; }}; }}; }};"#
-            ));
-        }
-    }
-    if !bindings.is_empty() {
-        reconfigure(format!("keybinds {{ {bindings} }}"), false);
-    }
-}
-
 impl SpaceMenu {
-    fn open_space_menu(&self) {
-        let mut configuration = self.descriptions.configuration();
-        configuration.insert("popup".to_owned(), "true".to_owned());
-        open_plugin_popup_with_options(
-            PLUGIN,
-            configuration,
-            0,
-            0,
-            tui::WIDTH,
-            tui::height(self.entries().len()),
-            PopupOptions::default()
-                .corner(PopupCorner::BottomRight)
-                .capture_all_keys(true)
-                .outside_click(OutsideClick::Close),
-        );
-    }
-
     fn resize_popup(&mut self) {
         let count = self.entries().len();
         self.selected = self.selected.min(count.saturating_sub(1));
-        let height = tui::height(count);
+        let height = height(count);
         if height != self.popup_height {
             self.popup_height = height;
-            set_popup_size(tui::WIDTH, height);
+            set_popup_size(WIDTH, height);
         }
     }
 
@@ -218,26 +129,14 @@ impl SpaceMenu {
         }
     }
 
-    fn ctrl_d(&mut self) {
-        let now = Instant::now();
-        let repeated = self
-            .pending_ctrl_d
-            .take()
-            .is_some_and(|(first, next_input)| {
-                self.input_events == next_input && now.duration_since(first) <= DOUBLE_TAP_WINDOW
-            });
-        if repeated {
-            self.open_space_menu();
-        } else {
-            switch_to_input_mode(&InputMode::Normal);
-            // The mode switch itself and the next key each emit InputReceived.
-            self.pending_ctrl_d = Some((now, self.input_events.wrapping_add(2)));
-        }
-    }
-
     fn key(&mut self, key: BareKey) -> bool {
         let entries = self.entries();
         self.selected = self.selected.min(entries.len().saturating_sub(1));
+        if let BareKey::Char(key) = key
+            && let Some(entry) = entries.iter().find(|entry| entry.key == Some(key))
+        {
+            return self.activate(entry.command);
+        }
         let entry = match key {
             BareKey::Esc | BareKey::Char(' ') => {
                 close_self();
@@ -259,7 +158,6 @@ impl SpaceMenu {
                 return true;
             }
             BareKey::Enter => entries.get(self.selected),
-            BareKey::Char(key) => entries.iter().find(|entry| entry.key == Some(key)),
             _ => None,
         };
         entry.is_some_and(|entry| self.activate(entry.command))
@@ -292,11 +190,6 @@ impl SpaceMenu {
 
         match self.page {
             Root => vec![
-                Entry::new('w', "Panes", Description::Panes, Menu(Windows)),
-                Entry::new('t', "Tabs", Description::Tabs, Menu(Tabs)),
-                Entry::new('s', "Session", Description::Session, Menu(Session)),
-            ],
-            Windows => vec![
                 Entry::new(
                     's',
                     "Split below",
@@ -309,18 +202,73 @@ impl SpaceMenu {
                     Description::SplitRight,
                     Split(Direction::Right),
                 ),
-                Entry::new('w', "Switch pane…", Description::PaneList, Menu(PanesList)),
+                Entry::new('p', "Switch pane…", Description::PaneList, Menu(PanesList)),
+                Entry::new('t', "Switch tab…", Description::TabList, Menu(TabsList)),
+                Entry::new('n', "New tab", Description::NewTab, NewTab),
+                Entry::new('w', "Pane tools", Description::Panes, Menu(Windows)),
+                Entry::new('e', "Session", Description::Session, Menu(Session)),
+            ],
+            Windows => vec![
+                Entry::new('m', "Move focus", Description::MoveFocus, Menu(PaneFocus)),
+                Entry::new(
+                    'r',
+                    "Resize pane",
+                    Description::ResizePane,
+                    Menu(PaneResize),
+                ),
                 Entry::new(
                     'f',
                     "Toggle fullscreen",
                     Description::Fullscreen,
                     Fullscreen,
                 ),
+                Entry::new(
+                    'a',
+                    "Toggle floating panes",
+                    Description::Floating,
+                    Floating,
+                ),
                 Entry::new('x', "Close focused pane", Description::ClosePane, ClosePane),
             ],
-            Tabs => vec![
-                Entry::new('n', "New tab", Description::NewTab, NewTab),
-                Entry::new('t', "Switch tab…", Description::TabList, Menu(TabsList)),
+            PaneFocus => vec![
+                Entry::new(
+                    'h',
+                    "Focus left",
+                    Description::FocusLeft,
+                    MoveFocus(Direction::Left),
+                ),
+                Entry::new(
+                    'j',
+                    "Focus below",
+                    Description::FocusBelow,
+                    MoveFocus(Direction::Down),
+                ),
+                Entry::new(
+                    'k',
+                    "Focus above",
+                    Description::FocusAbove,
+                    MoveFocus(Direction::Up),
+                ),
+                Entry::new(
+                    'l',
+                    "Focus right",
+                    Description::FocusRight,
+                    MoveFocus(Direction::Right),
+                ),
+            ],
+            PaneResize => vec![
+                Entry::new(
+                    'g',
+                    "Grow pane",
+                    Description::GrowPane,
+                    ResizePane(Resize::Increase),
+                ),
+                Entry::new(
+                    's',
+                    "Shrink pane",
+                    Description::ShrinkPane,
+                    ResizePane(Resize::Decrease),
+                ),
             ],
             Session => vec![Entry::new('d', "Detach", Description::Detach, Detach)],
             TabsList => self
@@ -365,30 +313,31 @@ enum Page {
     #[default]
     Root,
     Windows,
-    Tabs,
     Session,
     TabsList,
     PanesList,
+    PaneFocus,
+    PaneResize,
 }
 
 impl Page {
     fn title(self) -> &'static str {
         match self {
             Self::Root => "Commands",
-            Self::Windows => "Panes",
-            Self::Tabs => "Tabs",
+            Self::Windows => "Pane tools",
             Self::Session => "Session",
-            Self::TabsList => "Tabs / Switch tab",
-            Self::PanesList => "Panes / Switch pane",
+            Self::TabsList => "Switch tab",
+            Self::PanesList => "Switch pane",
+            Self::PaneFocus => "Panes / Move focus",
+            Self::PaneResize => "Panes / Resize pane",
         }
     }
 
     fn parent(self) -> Option<Self> {
         match self {
             Self::Root => None,
-            Self::Windows | Self::Tabs | Self::Session => Some(Self::Root),
-            Self::TabsList => Some(Self::Tabs),
-            Self::PanesList => Some(Self::Windows),
+            Self::Windows | Self::Session | Self::TabsList | Self::PanesList => Some(Self::Root),
+            Self::PaneFocus | Self::PaneResize => Some(Self::Windows),
         }
     }
 }
@@ -441,7 +390,10 @@ enum Command {
     Menu(Page),
     Split(Direction),
     FocusPane(PaneId),
+    MoveFocus(Direction),
+    ResizePane(Resize),
     Fullscreen,
+    Floating,
     ClosePane,
     NewTab,
     FocusTab(usize),
@@ -461,7 +413,10 @@ impl Command {
                 BTreeMap::new(),
             ),
             Self::FocusPane(pane) => focus_pane_with_id(pane, false, false),
+            Self::MoveFocus(direction) => move_focus(direction),
+            Self::ResizePane(resize) => resize_focused_pane(resize),
             Self::Fullscreen => toggle_focus_fullscreen(),
+            Self::Floating => toggle_floating_panes(None),
             Self::ClosePane => {
                 if let Ok((_, pane)) = get_focused_pane_info() {
                     close_pane_with_id(pane);

@@ -3,13 +3,7 @@ use std::fmt::Write;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-pub const WIDTH: usize = 54;
-const MAX_ITEMS: usize = 7;
 const DETAIL_ROWS: usize = 2;
-
-pub fn height(items: usize) -> usize {
-    items.clamp(1, MAX_ITEMS) + 8
-}
 
 pub struct Item<'a> {
     pub key: Option<char>,
@@ -335,6 +329,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sizes::{WIDTH, height};
 
     #[test]
     fn descriptions_wrap_wide_characters_and_clip_without_splitting_clusters() {

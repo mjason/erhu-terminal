@@ -138,7 +138,16 @@ fn run_zellij() -> Result<i32> {
         zellij::Distribution::new("erhu", env!("CARGO_PKG_VERSION"))
             .with_display_name("Erhu")
             .with_config(include_str!("../assets/config.kdl"))
-            .with_plugin("erhu-spc", include_bytes!(env!("ERHU_SPC_WASM"))),
+            .with_layout(zellij::DistributionLayout::new(
+                "erhu",
+                include_str!("../assets/layout.kdl"),
+            ))
+            .with_plugin("erhu-spc", include_bytes!(env!("ERHU_SPC_LAUNCHER_WASM")))
+            .with_plugin("erhu-spc-menu", include_bytes!(env!("ERHU_SPC_WASM")))
+            .with_plugin(
+                "zjstatus",
+                include_bytes!("../assets/vendor/zjstatus-v0.25.0.wasm"),
+            ),
     );
     Ok(0)
 }

@@ -5,12 +5,20 @@ const PREFIX: &str = "description.";
 #[derive(Clone, Copy)]
 pub enum Description {
     Panes,
-    Tabs,
     Session,
     SplitBelow,
     SplitRight,
     PaneList,
+    MoveFocus,
+    FocusLeft,
+    FocusBelow,
+    FocusAbove,
+    FocusRight,
+    ResizePane,
+    GrowPane,
+    ShrinkPane,
     Fullscreen,
+    Floating,
     ClosePane,
     NewTab,
     TabList,
@@ -24,9 +32,8 @@ impl Description {
         match self {
             Self::Panes => (
                 "panes",
-                "Split the workspace, switch panes, or expand the focused pane.",
+                "Move focus, resize, float, or close panes in the current tab.",
             ),
-            Self::Tabs => ("tabs", "Open a new tab or switch among the session's tabs."),
             Self::Session => ("session", "Leave this session running in the background."),
             Self::SplitBelow => (
                 "split-below",
@@ -37,9 +44,21 @@ impl Description {
                 "Open another terminal to the right of the focused pane.",
             ),
             Self::PaneList => ("pane-list", "Choose a terminal pane in the current tab."),
+            Self::MoveFocus => ("move-focus", "Move focus to a neighboring pane."),
+            Self::FocusLeft => ("focus-left", "Focus the pane to the left."),
+            Self::FocusBelow => ("focus-below", "Focus the pane below."),
+            Self::FocusAbove => ("focus-above", "Focus the pane above."),
+            Self::FocusRight => ("focus-right", "Focus the pane to the right."),
+            Self::ResizePane => ("resize-pane", "Adjust the size of the focused pane."),
+            Self::GrowPane => ("grow-pane", "Increase the size of the focused pane."),
+            Self::ShrinkPane => ("shrink-pane", "Decrease the size of the focused pane."),
             Self::Fullscreen => (
                 "fullscreen",
                 "Toggle between the focused pane and the full layout.",
+            ),
+            Self::Floating => (
+                "floating",
+                "Show or hide floating panes in the current tab.",
             ),
             Self::ClosePane => (
                 "close-pane",
@@ -70,10 +89,6 @@ impl Descriptions {
         )
     }
 
-    pub fn configuration(&self) -> BTreeMap<String, String> {
-        self.0.clone()
-    }
-
     pub fn get(&self, description: Description) -> &str {
         let (key, fallback) = description.text();
         self.0
@@ -92,27 +107,35 @@ mod tests {
     fn overrides_only_descriptions_and_falls_back_to_english() {
         let descriptions = Descriptions::from_configuration(BTreeMap::from([
             ("description.panes".into(), "切换终端窗格".into()),
-            ("description.tabs".into(), "  ".into()),
+            ("description.tab-list".into(), "  ".into()),
             ("tabs".into(), "ignored".into()),
         ]));
         assert_eq!(descriptions.get(Description::Panes), "切换终端窗格");
         assert_eq!(
-            descriptions.get(Description::Tabs),
-            Description::Tabs.text().1
+            descriptions.get(Description::TabList),
+            Description::TabList.text().1
         );
-        assert!(!descriptions.configuration().contains_key("tabs"));
+        assert!(!descriptions.0.contains_key("tabs"));
     }
 
     #[test]
     fn each_command_has_a_distinct_description_key() {
         let descriptions = [
             Description::Panes,
-            Description::Tabs,
             Description::Session,
             Description::SplitBelow,
             Description::SplitRight,
             Description::PaneList,
+            Description::MoveFocus,
+            Description::FocusLeft,
+            Description::FocusBelow,
+            Description::FocusAbove,
+            Description::FocusRight,
+            Description::ResizePane,
+            Description::GrowPane,
+            Description::ShrinkPane,
             Description::Fullscreen,
+            Description::Floating,
             Description::ClosePane,
             Description::NewTab,
             Description::TabList,

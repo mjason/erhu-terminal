@@ -1,8 +1,34 @@
 default_mode "locked"
+default_layout "erhu"
+theme "erhu"
+session_serialization false
 scroll_mode_sync false
 show_setup_screen false
 show_startup_tips false
 show_release_notes false
+
+ui {
+    pane_frames {
+        rounded_corners true
+        hide_session_name true
+    }
+}
+
+themes {
+    erhu {
+        fg "#eaf1f7"
+        bg "#161c25"
+        black "#161c25"
+        white "#eaf1f7"
+        red "#f28b91"
+        green "#6ee2c7"
+        yellow "#e8c68a"
+        blue "#8eb6f5"
+        magenta "#c6a0eb"
+        orange "#f3a77d"
+        cyan "#99cfdf"
+    }
+}
 
 plugins {
     erhu-spc location="zellij:erhu-spc"
@@ -12,18 +38,13 @@ load_plugins {
     "erhu-spc"
 }
 
-keybinds preset="unlock-first" unlock="Ctrl d" {
-    normal {
-        bind "Ctrl d" { SwitchToMode "Normal"; }
-        bind "i" "Esc" { SwitchToMode "Locked"; }
-        bind "h" "Left" { MoveFocus "Left"; }
-        bind "j" "Down" { MoveFocus "Down"; }
-        bind "k" "Up" { MoveFocus "Up"; }
-        bind "l" "Right" { MoveFocus "Right"; }
-        bind "Space" {
+keybinds clear-defaults=true {
+    shared {
+        bind "Ctrl d" {
             MessagePlugin "erhu-spc" {
-                name "bind-space"
+                name "bind-spc"
             }
+            SwitchToMode "Locked"
         }
     }
 }
