@@ -146,7 +146,7 @@ fn run_zellij() -> Result<i32> {
             .with_plugin("erhu-spc-menu", include_bytes!(env!("ERHU_SPC_WASM")))
             .with_plugin(
                 "zjstatus",
-                include_bytes!("../assets/vendor/zjstatus-v0.25.0.wasm"),
+                include_bytes!("../assets/vendor/zjstatus-v0.25.0-erhu.wasm"),
             ),
     );
     Ok(0)

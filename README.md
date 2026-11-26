@@ -26,7 +26,9 @@ cargo fmt --all --check
 
 ## Erhu 主题和 SPC 菜单
 
-新会话默认使用 Erhu 深色主题。底部的 zjstatus 状态栏左侧显示标签页，中间显示会话名，右侧提示 SPC 快捷键。屏幕空间不足时优先保留快捷键提示。可在 [config.kdl](crates/erhu/assets/config.kdl) 调整 Zellij 色板，在 [layout.kdl](crates/erhu/assets/layout.kdl) 调整状态栏布局。程序内嵌 [zjstatus v0.25.0](https://github.com/dj95/zjstatus/releases/tag/v0.25.0) 的官方 WASM，安装后可离线启动。上游 [MIT 许可证](crates/erhu/assets/vendor/zjstatus.LICENSE) 随源码提供。
+新会话默认使用 Erhu 深色主题。底栏左侧显示标签编号、前台进程图标和名称，右侧显示 SPC 快捷键及会话名。窄窗口优先保留快捷键提示。默认标签名随前台进程更新，手动设置的名称会保留。图标使用 Nerd Font，可在 [layout.kdl](crates/erhu/assets/layout.kdl) 将 `tab_process_icons` 改为 `"ascii"`。配色可在 [config.kdl](crates/erhu/assets/config.kdl) 调整。
+
+内嵌 WASM 基于 [zjstatus v0.25.0](https://github.com/dj95/zjstatus/releases/tag/v0.25.0)，应用 [Erhu 补丁](crates/erhu/assets/vendor/zjstatus-erhu.patch) 后执行 `cargo +stable build --locked --release --target wasm32-wasip1 --bin zjstatus` 即可重建。日常构建直接使用随源码提供的 WASM。上游 [MIT 许可证](crates/erhu/assets/vendor/zjstatus.LICENSE) 随源码提供。
 
 **按一次 `Ctrl-D` 打开右下角的 SPC 菜单**。默认的 Erhu 快捷键都从此进入。菜单关闭后，按键继续传给终端程序。默认绑定占用 `Ctrl-D`，包括 shell 原本用来输入 EOF 的场景。下表中的 `SPC` 指这次 `Ctrl-D`。
 

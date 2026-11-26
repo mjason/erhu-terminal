@@ -1,0 +1,252 @@
+diff --git a/src/bin/zjstatus.rs b/src/bin/zjstatus.rs
+index 0713b05..a27f514 100644
+--- a/src/bin/zjstatus.rs
++++ b/src/bin/zjstatus.rs
+@@ -17,3 +17,3 @@ use zjstatus::{
+         swap_layout::SwapLayoutWidget,
+-        tabs::TabsWidget,
++        tabs::{TabProcessIcons, TabsWidget, read_tab_processes},
+         widget::Widget,
+@@ -34,2 +34,5 @@ struct State {
+     focus_cwd_commands: Vec<String>,
++    tab_process_icons: Option<TabProcessIcons>,
++    tab_display_count: Option<usize>,
++    status_pane_id: u32,
+     err: Option<anyhow::Error>,
+@@ -94,2 +97,11 @@ impl ZellijPlugin for State {
+             zjstatus::widgets::command::focus_cwd_command_names(&configuration);
++        self.tab_process_icons = match configuration.get("tab_process_icons").map(String::as_str) {
++            Some("nerd") => Some(TabProcessIcons::Nerd),
++            Some("ascii") => Some(TabProcessIcons::Ascii),
++            _ => None,
++        };
++        self.tab_display_count = configuration
++            .get("tab_display_count")
++            .and_then(|count| count.parse().ok());
++        self.status_pane_id = get_plugin_ids().plugin_id;
+         self.userspace_configuration = configuration;
+@@ -107,2 +119,3 @@ impl ZellijPlugin for State {
+             tabs: Vec::new(),
++            tab_processes: BTreeMap::new(),
+             sessions: Vec::new(),
+@@ -175,3 +188,6 @@ impl ZellijPlugin for State {
+
+-        self.state.cols = cols;
++        if self.state.cols != cols {
++            self.state.cache_mask |= UpdateEventMask::Mode as u8;
++            self.state.cols = cols;
++        }
+
+@@ -383,2 +399,14 @@ impl State {
+                 self.state.cache_mask = 0;
++                if let Some(icons) = self.tab_process_icons
++                    && let Some(processes) = read_tab_processes(
++                        &self.state,
++                        self.status_pane_id,
++                        self.tab_display_count,
++                        icons,
++                    )
++                    && self.state.tab_processes != processes
++                {
++                    self.state.tab_processes = processes;
++                    self.state.cache_mask = UpdateEventMask::Tab as u8;
++                }
+
+diff --git a/src/config.rs b/src/config.rs
+index 4b4dbc1..afec73a 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -9,3 +9,3 @@ use crate::{
+     render::FormattedPart,
+-    widgets::{command::CommandResult, notification, widget::Widget},
++    widgets::{command::CommandResult, notification, tabs::TabProcess, widget::Widget},
+ };
+@@ -22,2 +22,3 @@ pub struct ZellijState {
+     pub tabs: Vec<TabInfo>,
++    pub tab_processes: BTreeMap<usize, TabProcess>,
+     pub sessions: Vec<SessionInfo>,
+diff --git a/src/widgets/session.rs b/src/widgets/session.rs
+index 9e27f6d..faf0253 100644
+--- a/src/widgets/session.rs
++++ b/src/widgets/session.rs
+@@ -4,7 +4,19 @@ use crate::{config::ZellijState, widgets::widget::Widget};
+
+-pub struct SessionWidget {}
++pub struct SessionWidget {
++    min_cols: usize,
++    max_width: usize,
++}
+
+ impl SessionWidget {
+-    pub fn new(_config: &BTreeMap<String, String>) -> Self {
+-        Self {}
++    pub fn new(config: &BTreeMap<String, String>) -> Self {
++        Self {
++            min_cols: config
++                .get("session_min_cols")
++                .and_then(|value| value.parse().ok())
++                .unwrap_or(0),
++            max_width: config
++                .get("session_max_width")
++                .and_then(|value| value.parse().ok())
++                .unwrap_or(usize::MAX),
++        }
+     }
+@@ -14,6 +26,9 @@ impl Widget for SessionWidget {
+     fn process(&self, _name: &str, state: &ZellijState) -> String {
+-        match &state.mode.session_name {
+-            Some(name) => name.to_owned(),
+-            None => "".to_owned(),
+-        }
++        state
++            .mode
++            .session_name
++            .as_ref()
++            .filter(|_| state.cols >= self.min_cols)
++            .map(|name| console::truncate_str(name, self.max_width, "…").into_owned())
++            .unwrap_or_default()
+     }
+diff --git a/src/widgets/tabs.rs b/src/widgets/tabs.rs
+index b62f581..8fbef5a 100644
+--- a/src/widgets/tabs.rs
++++ b/src/widgets/tabs.rs
+@@ -3,4 +3,4 @@ use std::{cmp, collections::BTreeMap};
+ use zellij_tile::{
+-    prelude::{InputMode, ModeInfo, PaneInfo, PaneManifest, TabInfo},
+-    shim::switch_tab_to,
++    prelude::{InputMode, ModeInfo, PaneId, PaneInfo, PaneManifest, TabInfo},
++    shim::{get_pane_running_command, switch_tab_to},
+ };
+@@ -153,3 +153,3 @@ impl Widget for TabsWidget {
+         for tab in &tabs {
+-            let content = self.render_tab(tab, &state.panes, &state.mode);
++            let content = self.render_tab(tab, state);
+             counter += 1;
+@@ -214,3 +214,3 @@ impl Widget for TabsWidget {
+
+-            let mut rendered_content = self.render_tab(tab, &state.panes, &state.mode);
++            let mut rendered_content = self.render_tab(tab, state);
+
+@@ -298,4 +298,7 @@ impl TabsWidget {
+
+-    fn render_tab(&self, tab: &TabInfo, panes: &PaneManifest, mode: &ModeInfo) -> String {
++    fn render_tab(&self, tab: &TabInfo, state: &ZellijState) -> String {
++        let mode = &state.mode;
++        let panes = &state.panes;
+         let formatters = self.select_format(tab, mode);
++        let process = state.tab_processes.get(&tab.position);
+         let mut output = "".to_owned();
+@@ -313,2 +316,23 @@ impl TabsWidget {
+
++            if content.contains("{process_icon}") {
++                content =
++                    content.replace("{process_icon}", process.map_or("", |process| process.icon));
++            }
++
++            if content.contains("{process_name}") {
++                let label = if mode.mode != InputMode::RenameTab
++                    && (tab_name.is_empty()
++                        || tab_name
++                            .strip_prefix("Tab #")
++                            .is_some_and(|index| index.parse::<usize>().is_ok()))
++                {
++                    process
++                        .and_then(|process| process.name.as_deref())
++                        .unwrap_or(tab_name)
++                } else {
++                    tab_name
++                };
++                content = content.replace("{process_name}", label);
++            }
++
+             if content.contains("{name}") {
+@@ -420,2 +444,89 @@ impl TabsWidget {
+
++#[derive(Clone, Copy)]
++pub enum TabProcessIcons {
++    Nerd,
++    Ascii,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct TabProcess {
++    icon: &'static str,
++    name: Option<String>,
++}
++
++impl TabProcess {
++    fn from_command(command: Option<&str>, icons: TabProcessIcons) -> Self {
++        let name = command
++            .and_then(|command| command.rsplit(['/', '\\']).next())
++            .map(|name| name.trim_start_matches('-'))
++            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control));
++        let nerd_icon = match name {
++            Some("nvim" | "vim" | "vi" | "hx" | "helix") => " ",
++            Some("codex" | "claude" | "opencode") => "󰚩 ",
++            Some("node" | "nodejs" | "deno" | "bun") => " ",
++            Some("cargo" | "rustc") => " ",
++            Some("ssh" | "mosh" | "mosh-client") => "󰣀 ",
++            Some(name) if name.starts_with("python") => " ",
++            _ => " ",
++        };
++        let shell = matches!(
++            name,
++            Some("sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "nu" | "tcsh" | "pwsh")
++        );
++        Self {
++            icon: match icons {
++                TabProcessIcons::Nerd => nerd_icon,
++                TabProcessIcons::Ascii => "> ",
++            },
++            name: name
++                .filter(|_| !shell)
++                .map(|name| console::truncate_str(name, 24, "…").into_owned()),
++        }
++    }
++}
++
++pub fn read_tab_processes(
++    state: &ZellijState,
++    status_pane_id: u32,
++    display_count: Option<usize>,
++    icons: TabProcessIcons,
++) -> Option<BTreeMap<usize, TabProcess>> {
++    let active = state.tabs.iter().find(|tab| tab.active)?;
++    // The layout creates a status pane in every tab. Only the visible one polls.
++    let active_panes = state.panes.panes.get(&active.position)?;
++    if !active_panes
++        .iter()
++        .any(|pane| pane.is_plugin && pane.id == status_pane_id)
++    {
++        return None;
++    }
++
++    let (_, _, visible) = get_tab_window(&state.tabs, display_count);
++    Some(
++        visible
++            .iter()
++            .map(|tab| {
++                let panes = state.panes.panes.get(&tab.position).into_iter().flatten();
++                let terminals = panes.filter(|pane| {
++                    !pane.is_plugin
++                        && !pane.is_suppressed
++                        && !pane.exited
++                        && (!pane.is_floating || tab.are_floating_panes_visible)
++                });
++                let pane = terminals.max_by_key(|pane| (pane.is_focused, pane.is_floating));
++                let command =
++                    pane.and_then(|pane| get_pane_running_command(PaneId::Terminal(pane.id)).ok());
++                let process = TabProcess::from_command(
++                    command
++                        .as_ref()
++                        .and_then(|argv| argv.first())
++                        .map(String::as_str),
++                    icons,
++                );
++                (tab.position, process)
++            })
++            .collect(),
++    )
++}
++
+ pub fn get_tab_window(
