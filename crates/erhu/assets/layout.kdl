@@ -3,7 +3,7 @@ layout {
         children
         pane size=1 borderless=true {
             plugin location="zellij:zjstatus" {
-                format_left   "{tabs}"
+                format_left   "#[bg=#1e1e2e] {tabs}"
                 format_right  "#[bg=#1e1e2e] #[fg=#89b4fa,bg=#363a4f,bold] Ctrl-D #[fg=#a6adc8,bg=#1e1e2e] SPC #[fg=#89b4fa,bg=#363a4f] {session} "
                 format_space  "#[bg=#1e1e2e]"
                 format_hide_on_overlength "true"
@@ -11,8 +11,8 @@ layout {
                 session_max_width "20"
                 session_min_cols "44"
 
-                tab_normal "#[fg=#1e2030,bg=#89b4fa,bold] {index} #[fg=#89b4fa,bg=#363a4f,bold] {process_icon}{process_name} "
-                tab_active "#[fg=#1e2030,bg=#fab387,bold] {index} #[fg=#fab387,bg=#363a4f,bold] {process_icon}{process_name} "
+                tab_normal "#[fg=#89b4fa,bg=#2d3c56,bold] {index} #[fg=#89b4fa,bg=#363a4f,bold] {process_icon}{process_name} "
+                tab_active "#[fg=#fab387,bg=#4a3736,bold] {index} #[fg=#fab387,bg=#363a4f,bold] {process_icon}{process_name} "
                 tab_separator "#[bg=#1e1e2e] "
                 tab_process_icons "nerd"
                 tab_display_count "5"
