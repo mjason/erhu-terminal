@@ -87,19 +87,6 @@ erhu connect server.example.com work --port 4433 \
 
 默认监听地址是 `127.0.0.1:4433`。客户端断线时退出本次 attach，重跑 `erhu connect` 可以重新接入。跨 `erhu service` 重启保留会话时，让会话和服务分别由独立进程或服务单元托管。
 
-## SwiftTerm 接入协议
+## Swift 原生客户端接入
 
-QUIC 使用 ALPN `erhu/1`。握手完成后，客户端打开一条双向流并发送 `Attach`。每帧由 **1 字节类型 + 4 字节大端 payload 长度 + payload** 组成。payload 上限为 16 KiB，接收端要处理分段读取及一次读取包含多帧的情况。
-
-| 类型 | 方向 | Payload |
-| --- | --- | --- |
-| 1 `Attach` | 客户端 → 服务端 | 32 字节二进制令牌，接 2 字节大端列数和 2 字节大端行数，最后是会话名 |
-| 2 `Ready` | 服务端 → 客户端 | 空，表示桥接进程已启动 |
-| 3 `Input` | 客户端 → 服务端 | 原始键盘或粘贴字节 |
-| 4 `Output` | 服务端 → 客户端 | PTY 原始输出字节 |
-| 5 `Resize` | 客户端 → 服务端 | 2 字节大端列数，接 2 字节大端行数 |
-| 6 `Detach` | 客户端 → 服务端 | 空 |
-| 7 `Exit` | 服务端 → 客户端 | 4 字节大端有符号退出码 |
-| 8 `Error` | 服务端 → 客户端 | UTF-8 错误信息 |
-
-列数与行数范围为 1 到 1000。会话名为 1 到 64 个 ASCII 字母、数字、连字符或下划线，首字符为字母或数字。`Attach` 中的令牌是从文件内的 64 个十六进制字符解码所得的 32 字节值。SwiftTerm 将 `Output` 的原始字节交给终端解析器，通过 delegate 发送 `Input` 和 `Resize`。Swift 客户端工程留待下一阶段。
+macOS 或 iOS 客户端使用 Swift 的 Network.framework 和 SwiftTerm，可直接连接现有 `erhu service`。见 [远程终端协议 erhu/1](docs/remote-protocol.md)，其中包含连接时序、帧格式、错误处理、测试向量和联调步骤。
