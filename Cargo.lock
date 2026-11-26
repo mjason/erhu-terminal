@@ -870,6 +870,7 @@ dependencies = [
  "erhu-quic",
  "tokio",
  "zellij",
+ "zellij-utils",
 ]
 
 [[package]]
@@ -901,6 +902,7 @@ dependencies = [
 name = "erhu-spc"
 version = "0.1.0"
 dependencies = [
+ "erhu-protocol",
  "unicode-segmentation",
  "unicode-width 0.2.3",
  "zellij-tile",

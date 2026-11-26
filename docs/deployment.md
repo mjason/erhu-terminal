@@ -83,17 +83,22 @@ journalctl --user -u erhu.service -f
 
 ## 创建会话并连接
 
-先在服务端通过同一个用户运行 `erhu attach --create work`。按 `Ctrl-D`、`e`、`d` 分离并保留会话。如果需要在有登录清理策略的服务器上保留会话，可以从独立的用户作用域创建它。
+服务会创建并维护 `main`。客户端带着可信的 `ca.pem` 和权限为 `0600` 的 `token` 直接连接。
 
 ```sh
-systemd-run --user --scope erhu attach --create work
+erhu connect dev.example.com --port 4433 --ca ./ca.pem --token-file ./token
 ```
 
-在客户端放好可信的 `ca.pem` 和 `token`，将令牌文件权限设为 `0600`。
+在 `main` 里按 `Ctrl-D`、`e`、`n` 创建并切换到新会话。要指定新会话名，可以在服务器窗格里运行 `erhu attach --create-background work`，再从 SPC 切换。按 `Ctrl-D`、`e`、`d` 分离并保留当前会话。
+
+客户端可单独查询运行中的会话，并显式连接相应名字。
 
 ```sh
+erhu remote-ls dev.example.com --port 4433 --ca ./ca.pem --token-file ./token
 erhu connect dev.example.com work --port 4433 --ca ./ca.pem --token-file ./token
 ```
+
+`main` 不能通过 Erhu 的会话管理菜单停止或删除。若底层进程崩溃或最后一个 shell 退出，服务会重建 `main`，原先附加的客户端可重连。
 
 ## 轮换令牌、升级及回滚
 
@@ -111,7 +116,7 @@ credentials="${XDG_CONFIG_HOME:-$HOME/.config}/erhu/credentials"
 
 升级时先在服务端和客户端准备同一版本，执行新版包中的 `./install.sh`，再重启服务。安装器使用同目录原子替换，保留 `erhu.previous`。回滚时运行 `./install.sh "$HOME/.local/bin/erhu.previous"` 再重启。系统安装使用 `sudo ./install.sh --system /usr/local/bin/erhu.previous`。
 
-服务重启会断开远程连接，可以重跑 `erhu connect`。在独立进程中已有的终端会话由原来的会话进程持有。关闭旧会话后新建会话即可加载新版内嵌 Zellij 和插件。
+服务重启会断开远程连接，可以重跑 `erhu connect`。Erhu 的 systemd 用户单元使用 `KillMode=process`，会话进程在服务重启时继续运行。已有会话会继续使用原来加载的 Zellij 和插件，新会话使用新版。升级旧部署时，用新版 `deploy/erhu.service` 更新用户单元，再运行 `systemctl --user daemon-reload` 后重启。
 
 ## 发布到 GitHub
 

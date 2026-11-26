@@ -41,17 +41,18 @@ cargo fmt --all --check
 | `SPC w r g` / `SPC w r s` | 放大 / 缩小当前 pane |
 | `SPC w f` / `SPC w x` | 切换当前 pane 的全屏状态 / 关闭当前 pane |
 | `SPC w a` | 显示或隐藏浮动 pane |
+| `SPC e n` | 创建并切换到一个自动命名的新会话 |
 | `SPC e s` | 从运行中的会话列表切换当前客户端 |
 | `SPC e m` | 打开会话管理界面 |
 | `SPC e d` | 从会话分离 |
 
-分离后可用同名重新连接，运行中的程序和窗格都保留。退出最后一个终端会结束会话。Erhu 默认关闭布局自动保存，同名新会话按默认布局启动。旧版本已有的快照仍可能在 `erhu list-sessions` 中显示为 `EXITED`，可以用 `erhu delete-session <会话名>` 清理对应的旧快照。
+分离后可用同名重新连接，运行中的程序和窗格都保留。退出最后一个终端会结束该会话，服务运行时会自动重建 `main`。Erhu 默认关闭布局自动保存，同名新会话按默认布局启动。旧版本已有的快照仍可能在 `erhu list-sessions` 中显示为 `EXITED`，可以用 `erhu delete-session <会话名>` 清理对应的旧快照。
 
 ## 会话管理
 
 `erhu ls` 列出执行命令的机器上的运行会话和已退出的会话。脚本可以用 `erhu ls --no-formatting` 获得无颜色的列表。在 Erhu 会话内外均可运行 `erhu sessions` 打开管理界面，会话内也可按 `Ctrl-D`、`e`、`m`。
 
-用上下键选择，`Enter` 连接或恢复会话，`r` 刷新列表。按 `x` 或 `Delete` 打开确认界面，再按 `y` 确认。选中 **Running** 会结束整个会话及其进程，包括标记为 **Current** 的当前会话。选中 **Exited** 会删除该会话的快照。按 `n` 或 `Esc` 取消确认，按 `Esc` 关闭管理界面。
+用上下键选择，`Enter` 连接或恢复会话，`r` 刷新列表。按 `x` 或 `Delete` 打开确认界面，再按 `y` 确认。选中 **Running** 会结束会话及其进程，选中 **Exited** 会删除该会话的快照。`main` 标为 **Managed**，停止和删除操作会被拒绝。按 `n` 或 `Esc` 取消确认，按 `Esc` 关闭管理界面。
 
 菜单底部显示当前选中操作的说明。可以按显示的快捷键、用鼠标选择，或用上下方向键移动后按 `Enter`。在方向焦点子菜单里，`h/j/k/l` 直接执行操作。按 `Backspace` 或左方向键返回上一级，按 `Esc`、`Space` 或再按一次 `Ctrl-D` 关闭菜单。
 
@@ -74,13 +75,7 @@ plugins {
 
 ## 前台启动
 
-先在服务端创建一个由当前用户持有的会话。
-
-```sh
-erhu attach --create work
-```
-
-在服务端另一终端以同一个 Unix 用户启动服务。准备 PEM 格式的服务端证书链和私钥，证书的 SAN 须包含客户端使用的主机名或 IP。以下命令生成一个新的 256 位令牌。
+用普通 Unix 用户启动服务。准备 PEM 格式的服务端证书链和私钥，证书的 SAN 须包含客户端使用的主机名或 IP。以下命令生成一个新的 256 位令牌。
 
 ```sh
 umask 077
@@ -93,8 +88,15 @@ erhu service --listen 0.0.0.0:4433 \
 把用于信任服务端的 CA 证书和令牌文件交给客户端。令牌授予该 Unix 用户的交互式终端访问权限。服务启动时读取令牌，轮换后重启服务。
 
 ```sh
-erhu connect server.example.com work --port 4433 \
+erhu connect server.example.com --port 4433 \
   --ca ca.pem --token-file .erhu-local/token
+```
+
+服务在启动时自动准备 `main`。连接时省略会话名即可进入 `main`，服务会在它意外退出后重新创建。用 `Ctrl-D`、`e`、`n` 创建一个新会话，用 `Ctrl-D`、`e`、`s` 在已有会话间切换。`main` 在管理界面标记为 **Managed**，普通会话可继续停止和删除。
+
+```sh
+erhu remote-ls server.example.com --ca ca.pem --token-file .erhu-local/token
+erhu connect server.example.com work --ca ca.pem --token-file .erhu-local/token
 ```
 
 默认监听地址是 `127.0.0.1:4433`。客户端断线时退出本次 attach，重跑 `erhu connect` 可以重新接入。跨 `erhu service` 重启保留会话时，让会话和服务分别由独立进程或服务单元托管。

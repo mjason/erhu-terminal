@@ -77,7 +77,7 @@ def smoke(binary, root):
         shown("work", "Commands")
         keys("work", "e", "m")
         shown("work", "Current")
-        keys("work", "x")
+        keys("work", "Up", "Up", "x")
         shown("work", "Stop a-current")
         keys("work", "n")
         shown("work", "Manage sessions")
@@ -90,7 +90,7 @@ def smoke(binary, root):
 
         start("manager", "sessions")
         shown("manager", "b-other")
-        keys("manager", "Delete")
+        keys("manager", "Up", "Delete")
         shown("manager", "Stop b-other")
         keys("manager", "y")
         wait(lambda: "b-other" not in capture("manager") and closed("other"),

@@ -2,6 +2,7 @@ mod client;
 pub mod files;
 mod server;
 pub mod session_status;
+mod sessions;
 mod stream;
 mod tls;
 
@@ -10,8 +11,10 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use erhu_protocol::TOKEN_LEN;
 
-pub use client::{Connect, connect};
+pub use client::{Connect, Remote, connect, list_sessions};
+pub use erhu_protocol::MAIN_SESSION;
 pub use server::{Service, serve};
+pub use sessions::SessionList;
 
 fn read_token(path: &Path) -> Result<[u8; TOKEN_LEN]> {
     let text = std::fs::read_to_string(path)

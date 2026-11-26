@@ -6,6 +6,7 @@ pub const ALPN: &[u8] = b"erhu/2";
 pub const MAX_PAYLOAD: usize = 16 * 1024;
 pub const TOKEN_LEN: usize = 32;
 pub const HEADER_LEN: usize = 5;
+pub const MAIN_SESSION: &str = "main";
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,6 +19,8 @@ pub enum Kind {
     Detach = 6,
     Exit = 7,
     Error = 8,
+    ListSessions = 9,
+    SessionList = 10,
 }
 
 impl TryFrom<u8> for Kind {
@@ -33,6 +36,8 @@ impl TryFrom<u8> for Kind {
             6 => Ok(Self::Detach),
             7 => Ok(Self::Exit),
             8 => Ok(Self::Error),
+            9 => Ok(Self::ListSessions),
+            10 => Ok(Self::SessionList),
             _ => Err(invalid("unknown frame type")),
         }
     }
@@ -91,7 +96,9 @@ pub struct Attach<'a> {
 
 impl Attach<'_> {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
-        validate_name(self.session)?;
+        if !self.session.is_empty() {
+            validate_name(self.session)?;
+        }
         let size = self.size.encode();
         Size::decode(&size)?;
         let mut bytes = Vec::with_capacity(TOKEN_LEN + size.len() + self.session.len());
@@ -118,7 +125,12 @@ impl Attach<'_> {
             Some((session, client)) => (session, Some(client)),
             None => (session, None),
         };
-        validate_name(session)?;
+        let session = if session.is_empty() {
+            MAIN_SESSION
+        } else {
+            validate_name(session)?;
+            session
+        };
         if let Some(client) = client {
             validate_name(client)?;
         }
@@ -131,7 +143,7 @@ impl Attach<'_> {
     }
 }
 
-fn validate_name(session: &str) -> io::Result<()> {
+pub fn validate_name(session: &str) -> io::Result<()> {
     if session.len() <= 64
         && session
             .as_bytes()
@@ -201,5 +213,22 @@ mod tests {
         assert_eq!(Attach::decode(&bytes).unwrap().client, Some("desk"));
         assert!(Attach::decode(&bytes[..37]).is_ok());
         assert!(Attach::decode(&bytes[..41]).is_err());
+    }
+
+    #[test]
+    fn omitted_session_defaults_to_main() {
+        for client in [None, Some("desk")] {
+            let bytes = Attach {
+                token: &[0; TOKEN_LEN],
+                size: Size { cols: 80, rows: 24 },
+                session: "",
+                client,
+            }
+            .encode()
+            .unwrap();
+            let request = Attach::decode(&bytes).unwrap();
+            assert_eq!(request.session, MAIN_SESSION);
+            assert_eq!(request.client, client);
+        }
     }
 }

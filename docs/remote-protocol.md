@@ -1,12 +1,12 @@
 # Erhu 远程协议 erhu/2
 
-`erhu service` 通过 QUIC 附加终端，并将窗格中的文件和网页命令交付给指定的远端客户端。本文供 Swift 原生客户端接入。[服务端启动](../README.md#启动)
+`erhu service` 通过 QUIC 查询会话、附加终端，并将窗格中的文件和网页命令交付给指定的远端客户端。本文供 Swift 原生客户端接入。[服务端安装和授权](deployment.md)
 
 ## 连接和分帧
 
 使用 QUIC 可靠字节流，默认 UDP 端口为 `4433`，TLS ALPN 为区分大小写的 ASCII `erhu/2`。客户端按连接使用的 DNS 名或 IP 校验证书 SAN，并验证可信 CA。应用认证使用 32 字节令牌。CLI 的令牌文件为 64 个十六进制字符，去除首尾空白后解码为原始字节。
 
-完成 TLS 握手后，客户端主动打开一条双向终端流并发送 `Attach`。服务端随后可在同一连接上主动打开额外的双向流，每条处理一个文件操作或一次网页预览。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
+完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach` 连接终端或用 `ListSessions` 查询会话。附加终端后，服务端可在同一连接上主动打开额外的双向流，每条处理一个文件操作或一次网页预览。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
 
 所有流使用相同帧头，其后紧跟 payload。
 
@@ -31,9 +31,9 @@
 | 7 | `Exit` | 服务端 → 客户端 | 大端 Int32 退出码 |
 | 8 | `Error` | 服务端 → 客户端 | UTF-8 错误文字 |
 
-`Attach` 中会话名从偏移 36 开始。会话名和可选客户端名各为 1～64 个 ASCII 字母、数字、连字符或下划线，首字符为字母或数字。无客户端名时省略整个后缀。客户端名在同一服务的在线连接中唯一。服务端未收到名字时分配 `client-N`。窗口维度各为 1～1000 个字符格。
+`Attach` 中会话名从偏移 36 开始。会话名可为零字节，代表默认会话 `main`。空会话名后可直接追加 `00` 和客户端名。非空会话名和可选客户端名各为 1～64 个 ASCII 字母、数字、连字符或下划线，首字符为字母或数字。无客户端名时省略整个后缀。客户端名在同一服务的在线连接中唯一。服务端未收到名字时分配 `client-N`。窗口维度各为 1～1000 个字符格。
 
-`Ready` 表示 PTY 桥接进程已启动。会话由服务端提前创建，附加失败有时通过 PTY 发为 `Output`，随后发送非零 `Exit`。正常连接后并行读写。键盘、粘贴、鼠标和终端查询响应都以原始字节发送，保留终端解析器的连续状态。服务端运行 `TERM=xterm-256color`，`Ctrl-D` 发送 `04` 打开 SPC。
+`Ready` 表示 PTY 桥接进程已启动。服务会创建 `main` 并在它意外退出后重建。显式会话名必须匹配一个运行中的会话，否则返回 `Error`。若会话在检查后退出，附加失败也可能通过 PTY 发为 `Output`，随后发送非零 `Exit`。正常连接后并行读写。键盘、粘贴、鼠标和终端查询响应都以原始字节发送，保留终端解析器的连续状态。服务端运行 `TERM=xterm-256color`，`Ctrl-D` 发送 `04` 打开 SPC。
 
 分离时发送 `Detach` 和发送方向 FIN，继续接收 `Output`，直到 `Exit(0)` 或 attach 进程本身的结果。重新接入时新建连接并发 `Attach`。TLS、帧校验或网络中断可能直接关闭连接。服务端对 TLS 握手、等待第一条流和读取首帧分别设 10 秒超时，CLI 发出 `Attach` 后最多等待 15 秒。
 
@@ -50,6 +50,14 @@ Resize  05 00 00 00 04 00 60 00 24
 Detach  06 00 00 00 00
 Exit    07 00 00 00 04 00 00 00 00
 ```
+
+## 会话查询
+
+查询使用独立 QUIC 连接。TLS 握手后，客户端打开双向流，发送 `ListSessions`（ID 9，payload 恰好为 32 字节令牌），然后结束发送方向。服务端验证令牌，返回一帧 `SessionList`（ID 10）或 `Error`（ID 8），随后结束发送方向。查询无需创建 PTY。
+
+`SessionList` payload 是 UTF-8 JSON，例如 `{"default":"main","sessions":["main","work"]}`。`sessions` 只列出当前运行且可用 `Attach` 命名连接的会话，按名称排序。查询结果是快照，会话可能在查询和连接之间发生变化。
+
+要进入列表中的会话，客户端新建 QUIC 连接并发送带相应名称的 `Attach`。命令行等价操作是 `erhu remote-ls HOST --ca ca.pem --token-file token`。
 
 ## 服务端发起的操作流
 

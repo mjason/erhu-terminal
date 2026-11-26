@@ -25,27 +25,16 @@ fn cli() -> Command {
                 .arg(file("key", "Server private key in PEM"))
                 .arg(file("token-file", "File containing the access token")),
         )
+        .subcommand(remote_args(
+            Command::new("remote-ls").about("List running sessions on an Erhu service"),
+        ))
         .subcommand(
-            Command::new("connect")
-                .about("Attach to a remote Zellij session over QUIC")
-                .arg(
-                    Arg::new("host")
-                        .required(true)
-                        .help("DNS name or IP in the service certificate"),
-                )
+            remote_args(Command::new("connect").about("Attach to a remote Erhu session over QUIC"))
                 .arg(
                     Arg::new("session")
-                        .required(true)
+                        .default_value(erhu_quic::MAIN_SESSION)
                         .help("Existing session on the service host"),
                 )
-                .arg(
-                    Arg::new("port")
-                        .long("port")
-                        .default_value("4433")
-                        .value_parser(value_parser!(u16).range(1..)),
-                )
-                .arg(file("ca", "Trusted CA certificates in PEM"))
-                .arg(file("token-file", "File containing the access token"))
                 .arg(
                     Arg::new("name")
                         .long("name")
@@ -64,6 +53,23 @@ fn cli() -> Command {
                     "Open authorized previews in the local browser",
                 )),
         )
+}
+
+fn remote_args(command: Command) -> Command {
+    command
+        .arg(
+            Arg::new("host")
+                .required(true)
+                .help("DNS name or IP in the service certificate"),
+        )
+        .arg(
+            Arg::new("port")
+                .long("port")
+                .default_value("4433")
+                .value_parser(value_parser!(u16).range(1..)),
+        )
+        .arg(file("ca", "Trusted CA certificates in PEM"))
+        .arg(file("token-file", "File containing the access token"))
 }
 
 fn flag(name: &'static str, help: &'static str) -> Arg {
@@ -92,7 +98,7 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     let result = match first.as_deref().and_then(OsStr::to_str) {
-        Some("service" | "connect") => {
+        Some("service" | "connect" | "remote-ls") => {
             let (command, args) = cli()
                 .get_matches()
                 .remove_subcommand()
@@ -159,15 +165,19 @@ fn run_remote(command: &str, mut args: ArgMatches) -> Result<i32> {
     runtime.block_on(async {
         match command {
             "service" => run_service(args).await,
+            "remote-ls" => {
+                let list = erhu_quic::list_sessions(remote_connection(&mut args)).await?;
+                for name in list.sessions {
+                    println!("{name}");
+                }
+                Ok(0)
+            }
             "connect" => {
                 let open_preview = args.get_flag("open-preview");
                 let config = erhu_quic::Connect {
-                    host: required(&mut args, "host"),
-                    port: required(&mut args, "port"),
+                    remote: remote_connection(&mut args),
                     session: required(&mut args, "session"),
                     name: args.remove_one("name"),
-                    ca: required(&mut args, "ca"),
-                    token_file: required(&mut args, "token-file"),
                     files: erhu_quic::files::ClientOptions {
                         receive_dir: args.remove_one("receive-dir"),
                         upload: args.remove_one("upload"),
@@ -179,6 +189,15 @@ fn run_remote(command: &str, mut args: ArgMatches) -> Result<i32> {
             _ => unreachable!("only remote commands reach this dispatcher"),
         }
     })
+}
+
+fn remote_connection(args: &mut ArgMatches) -> erhu_quic::Remote {
+    erhu_quic::Remote {
+        host: required(args, "host"),
+        port: required(args, "port"),
+        ca: required(args, "ca"),
+        token_file: required(args, "token-file"),
+    }
 }
 
 fn shell_file(args: impl Iterator<Item = std::ffi::OsString>) -> Result<i32> {
@@ -283,7 +302,8 @@ async fn run_service(mut args: ArgMatches) -> Result<i32> {
         key: required(&mut args, "key"),
         token_file: required(&mut args, "token-file"),
     };
-    erhu_quic::serve(config, std::env::current_exe()?).await?;
+    zellij_utils::distribution::set_distribution(distribution()?)?;
+    erhu_quic::serve(config, std::env::current_exe()?, running_sessions).await?;
     Ok(0)
 }
 
@@ -294,6 +314,65 @@ async fn run_service(_args: ArgMatches) -> Result<i32> {
 
 #[cfg(feature = "embedded-zellij")]
 fn run_zellij() -> Result<i32> {
+    protect_main_session()?;
+    if let Some(path) = std::env::var_os(erhu_quic::session_status::SOCKET_ENV) {
+        // The attach process has not started any threads yet. Keep the private
+        // reporting socket out of servers and shells it may subsequently spawn.
+        unsafe { std::env::remove_var(erhu_quic::session_status::SOCKET_ENV) };
+        erhu_quic::session_status::report(std::path::Path::new(&path))?;
+    }
+    zellij::run(distribution()?);
+    Ok(0)
+}
+
+#[cfg(feature = "embedded-zellij")]
+fn running_sessions() -> Result<Vec<String>> {
+    Ok(zellij_utils::sessions::get_sessions()
+        .map_err(std::io::Error::from)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
+}
+
+#[cfg(feature = "embedded-zellij")]
+fn protect_main_session() -> Result<()> {
+    use clap::Parser;
+    use zellij_utils::cli::{CliAction, CliArgs, Command, Sessions};
+
+    let Ok(args) = CliArgs::try_parse() else {
+        return Ok(());
+    };
+    match args.command {
+        Some(Command::Sessions(
+            Sessions::KillSession { target_session }
+            | Sessions::DeleteSession { target_session, .. },
+        )) if target_session.as_deref() == Some(erhu_quic::MAIN_SESSION) => {
+            anyhow::bail!("main is managed by Erhu and cannot be stopped or deleted")
+        }
+        Some(Command::Sessions(
+            Sessions::KillAllSessions { .. } | Sessions::DeleteAllSessions { .. },
+        )) => {
+            anyhow::bail!("main is protected; stop or delete individual sessions in erhu sessions")
+        }
+        Some(Command::Action(action)) => {
+            if let CliAction::RenameSession { name } = *action {
+                let current = args
+                    .session
+                    .or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok());
+                anyhow::ensure!(
+                    name != erhu_quic::MAIN_SESSION
+                        && current.as_deref() != Some(erhu_quic::MAIN_SESSION),
+                    "main is managed by Erhu and cannot be renamed"
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(feature = "embedded-zellij")]
+fn distribution() -> Result<zellij::Distribution> {
     let bin = erhu_quic::files::install_commands(&std::env::current_exe()?)?;
     let socket = erhu_quic::files::socket_path()?;
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -305,32 +384,23 @@ fn run_zellij() -> Result<i32> {
         path,
         socket
     );
-    if let Some(path) = std::env::var_os(erhu_quic::session_status::SOCKET_ENV) {
-        // The attach process has not started any threads yet. Keep the private
-        // reporting socket out of servers and shells it may subsequently spawn.
-        unsafe { std::env::remove_var(erhu_quic::session_status::SOCKET_ENV) };
-        erhu_quic::session_status::report(std::path::Path::new(&path))?;
-    }
-    zellij::run(
-        zellij::Distribution::new("erhu", env!("CARGO_PKG_VERSION"))
-            .with_display_name("Erhu")
-            .with_config(Box::leak(config.into_boxed_str()))
-            .with_layout(zellij::DistributionLayout::new(
-                "erhu",
-                include_str!("../assets/layout.kdl"),
-            ))
-            .with_layout(zellij::DistributionLayout::new(
-                "erhu-sessions",
-                include_str!("../assets/sessions.kdl"),
-            ))
-            .with_plugin("erhu-spc", include_bytes!(env!("ERHU_SPC_LAUNCHER_WASM")))
-            .with_plugin("erhu-spc-menu", include_bytes!(env!("ERHU_SPC_WASM")))
-            .with_plugin(
-                "zjstatus",
-                include_bytes!("../assets/vendor/zjstatus-v0.25.0-erhu.wasm"),
-            ),
-    );
-    Ok(0)
+    Ok(zellij::Distribution::new("erhu", env!("CARGO_PKG_VERSION"))
+        .with_display_name("Erhu")
+        .with_config(Box::leak(config.into_boxed_str()))
+        .with_layout(zellij::DistributionLayout::new(
+            "erhu",
+            include_str!("../assets/layout.kdl"),
+        ))
+        .with_layout(zellij::DistributionLayout::new(
+            "erhu-sessions",
+            include_str!("../assets/sessions.kdl"),
+        ))
+        .with_plugin("erhu-spc", include_bytes!(env!("ERHU_SPC_LAUNCHER_WASM")))
+        .with_plugin("erhu-spc-menu", include_bytes!(env!("ERHU_SPC_WASM")))
+        .with_plugin(
+            "zjstatus",
+            include_bytes!("../assets/vendor/zjstatus-v0.25.0-erhu.wasm"),
+        ))
 }
 
 #[cfg(not(feature = "embedded-zellij"))]

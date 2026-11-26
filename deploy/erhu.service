@@ -7,6 +7,8 @@ Environment=ERHU_LISTEN=127.0.0.1:4433
 EnvironmentFile=-%E/erhu/service.env
 ExecStart=/usr/bin/env erhu service --listen ${ERHU_LISTEN} --cert %E/erhu/credentials/server-chain.pem --key %E/erhu/credentials/server-key.pem --token-file %E/erhu/credentials/token
 UMask=0077
+# Zellij servers created by the bridge keep their sessions across service restarts.
+KillMode=process
 Restart=on-failure
 RestartSec=3s
 

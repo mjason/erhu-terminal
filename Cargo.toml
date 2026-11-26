@@ -27,6 +27,7 @@ subtle = "2.6"
 tokio = { version = "1.54", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 zellij = { version = "=0.46.1", default-features = false }
 zellij-tile = "=0.46.1"
+zellij-utils = { version = "=0.46.1", default-features = false }
 
 [profile.dev]
 debug = "line-tables-only"

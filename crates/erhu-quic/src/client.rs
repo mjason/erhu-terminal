@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use erhu_protocol::{Attach, Kind, MAX_PAYLOAD, Size};
 use erhu_tty::{LocalTerminal, TerminalIo};
 use quinn::{Endpoint, RecvStream, SendStream};
@@ -10,36 +10,25 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-use crate::{files, read_token, stream, tls};
+use crate::{SessionList, files, read_token, stream, tls};
 
-pub struct Connect {
+pub struct Remote {
     pub host: String,
     pub port: u16,
-    pub session: String,
-    pub name: Option<String>,
     pub ca: PathBuf,
     pub token_file: PathBuf,
+}
+
+pub struct Connect {
+    pub remote: Remote,
+    pub session: String,
+    pub name: Option<String>,
     pub files: files::ClientOptions,
 }
 
 pub async fn connect(config: Connect) -> Result<i32> {
-    let token = read_token(&config.token_file)?;
-    let tls = tls::client(&config.ca)?;
-    let addresses = tokio::net::lookup_host((config.host.as_str(), config.port)).await?;
-    let mut connection = None;
-    let mut last_error = None;
-    for remote in addresses {
-        match dial(remote, &config.host, tls.clone()).await {
-            Ok(pair) => {
-                connection = Some(pair);
-                break;
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-    let (_endpoint, connection) = connection.ok_or_else(|| {
-        last_error.unwrap_or_else(|| anyhow::anyhow!("host resolved to no addresses"))
-    })?;
+    let token = read_token(&config.remote.token_file)?;
+    let (_endpoint, connection) = connect_endpoint(&config.remote).await?;
     let (mut send, mut recv) = connection.open_bi().await?;
     let mut terminal = LocalTerminal::open().context("open local terminal")?;
     let mut resize = signal(SignalKind::window_change())?;
@@ -82,6 +71,45 @@ pub async fn connect(config: Connect) -> Result<i32> {
         _ = interrupt.recv() => Ok(130),
         _ = hangup.recv() => Ok(129),
     }
+}
+
+pub async fn list_sessions(config: Remote) -> Result<SessionList> {
+    let token = read_token(&config.token_file)?;
+    let (_endpoint, connection) = connect_endpoint(&config).await?;
+    let (mut send, mut recv) = connection.open_bi().await?;
+    stream::send(&mut send, Kind::ListSessions, &token).await?;
+    send.finish()?;
+
+    let mut payload = [0; MAX_PAYLOAD];
+    let (kind, bytes) = timeout(Duration::from_secs(15), async {
+        let frame = stream::receive(&mut recv, &mut payload).await?;
+        ensure!(
+            recv.read(&mut [0]).await?.is_none(),
+            "unexpected session list data"
+        );
+        Ok::<_, anyhow::Error>(frame)
+    })
+    .await??;
+    // Keep the connection alive long enough to acknowledge the response and FIN.
+    let _ = timeout(Duration::from_secs(1), connection.closed()).await;
+    match (kind, bytes) {
+        (Kind::SessionList, bytes) => Ok(serde_json::from_slice(bytes)?),
+        (Kind::Error, message) => bail!("{}", String::from_utf8_lossy(message)),
+        _ => bail!("expected session list response"),
+    }
+}
+
+async fn connect_endpoint(config: &Remote) -> Result<(Endpoint, quinn::Connection)> {
+    let tls = tls::client(&config.ca)?;
+    let addresses = tokio::net::lookup_host((config.host.as_str(), config.port)).await?;
+    let mut last_error = None;
+    for remote in addresses {
+        match dial(remote, &config.host, tls.clone()).await {
+            Ok(pair) => return Ok(pair),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("host resolved to no addresses")))
 }
 
 async fn dial(

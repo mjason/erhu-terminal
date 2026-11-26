@@ -15,7 +15,9 @@ use tokio::time::timeout;
 
 use crate::{
     files::{broker::Hub, runtime::Socket},
-    read_token, stream, tls,
+    read_token,
+    sessions::{self, RunningSessions},
+    stream, tls,
 };
 
 pub struct Service {
@@ -25,7 +27,7 @@ pub struct Service {
     pub token_file: PathBuf,
 }
 
-pub async fn serve(config: Service, executable: PathBuf) -> Result<()> {
+pub async fn serve(config: Service, executable: PathBuf, running: RunningSessions) -> Result<()> {
     let token = read_token(&config.token_file)?;
     let endpoint = Endpoint::server(tls::server(&config.cert, &config.key)?, config.listen)
         .context("bind QUIC listener")?;
@@ -35,12 +37,16 @@ pub async fn serve(config: Service, executable: PathBuf) -> Result<()> {
     let mut transfers = JoinSet::new();
     let socket = Socket::bind()?;
     let hub = Hub::default();
+    sessions::ensure_main(&executable, running).await?;
+    let monitor = sessions::monitor_main(&executable, running);
+    tokio::pin!(monitor);
     eprintln!("erhu service listening on {}", endpoint.local_addr()?);
 
     loop {
         tokio::select! {
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
+            _ = &mut monitor => unreachable!("the session monitor has no normal exit"),
             Some(result) = connections.join_next() => {
                 match result {
                     Ok(Ok(())) => {}
@@ -68,7 +74,7 @@ pub async fn serve(config: Service, executable: PathBuf) -> Result<()> {
                 let hub = hub.clone();
                 connections.spawn(async move {
                     let connection = timeout(Duration::from_secs(10), incoming).await??;
-                    handle(connection, &token, &executable, hub).await
+                    handle(connection, &token, &executable, hub, running).await
                 });
             }
         }
@@ -85,6 +91,7 @@ async fn handle(
     token: &[u8; TOKEN_LEN],
     executable: &Path,
     hub: Hub,
+    running: RunningSessions,
 ) -> Result<()> {
     let (mut send, mut recv) = timeout(Duration::from_secs(10), connection.accept_bi()).await??;
     let mut payload = [0; MAX_PAYLOAD];
@@ -93,6 +100,28 @@ async fn handle(
         stream::receive(&mut recv, &mut payload),
     )
     .await??;
+    if kind == Kind::ListSessions {
+        if !bool::from(token.ct_eq(bytes)) {
+            stream::send(&mut send, Kind::Error, b"session list rejected").await?;
+        } else {
+            let result = sessions::list(running).await.and_then(|list| {
+                let encoded = serde_json::to_vec(&list)?;
+                ensure!(
+                    encoded.len() <= MAX_PAYLOAD,
+                    "session list exceeds frame limit"
+                );
+                Ok(encoded)
+            });
+            match result {
+                Ok(encoded) => stream::send(&mut send, Kind::SessionList, &encoded).await?,
+                Err(error) => {
+                    eprintln!("erhu session list: {error:#}");
+                    stream::send(&mut send, Kind::Error, b"could not list sessions").await?;
+                }
+            }
+        }
+        return finish(&mut send).await;
+    }
     let request = Attach::decode(bytes);
     let request = match (kind, request) {
         (Kind::Attach, Ok(request)) if bool::from(token.ct_eq(request.token)) => request,
@@ -101,6 +130,14 @@ async fn handle(
             return finish(&mut send).await;
         }
     };
+    if !tokio::task::spawn_blocking(running)
+        .await??
+        .iter()
+        .any(|name| name == request.session)
+    {
+        stream::send(&mut send, Kind::Error, b"session is not running").await?;
+        return finish(&mut send).await;
+    }
 
     let status = tempfile::Builder::new()
         .prefix("c-")

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use erhu_protocol::MAIN_SESSION;
 use zellij_tile::prelude::{actions::Action, *};
 
 use crate::descriptions::{Description, Descriptions};
@@ -20,6 +21,7 @@ struct SpaceMenu {
     managed_sessions: Vec<Session>,
     pending_session: Option<Session>,
     session_status: Option<String>,
+    session_refresh_pending: bool,
     from_spc: bool,
     standalone: bool,
     descriptions: Descriptions,
@@ -39,6 +41,7 @@ impl ZellijPlugin for SpaceMenu {
         if !self.from_spc {
             self.page = Page::ManageSessions;
             self.refresh_sessions();
+            self.schedule_session_refresh();
         }
         self.popup_height = height(self.entries().len());
         subscribe(&[
@@ -75,11 +78,7 @@ impl ZellijPlugin for SpaceMenu {
             }
             Event::Key(key) if key.has_no_modifiers() => self.key(key.bare_key),
             Event::Mouse(mouse) => self.mouse(mouse),
-            Event::Timer(_) if self.page == Page::ManageSessions => {
-                self.refresh_sessions();
-                self.resize_popup();
-                true
-            }
+            Event::Timer(_) => self.refresh_session_page(),
             _ => false,
         }
     }
@@ -175,6 +174,12 @@ impl SpaceMenu {
         match (self.page, key) {
             (Page::ManageSessions, BareKey::Char('x') | BareKey::Delete) => {
                 if let Some(session) = self.managed_sessions.get(self.selected).cloned() {
+                    if session.name == MAIN_SESSION {
+                        self.session_status = Some(
+                            "main is managed by Erhu and cannot be stopped or deleted.".into(),
+                        );
+                        return true;
+                    }
                     self.pending_session = Some(session);
                     self.open(Page::ConfirmSessionAction);
                     return true;
@@ -271,10 +276,6 @@ impl SpaceMenu {
                     Ok(()) => {
                         self.managed_sessions
                             .retain(|entry| entry.name != session.name);
-                        // A stopped server may still be removing its socket or saving its layout.
-                        if session.running {
-                            set_timeout(1.0);
-                        }
                     }
                     Err(error) => {
                         self.refresh_sessions();
@@ -294,15 +295,7 @@ impl SpaceMenu {
 
     fn open(&mut self, page: Page) {
         if page == Page::SessionsList {
-            self.sessions = get_session_list()
-                .map(|snapshot| {
-                    snapshot
-                        .live_sessions
-                        .into_iter()
-                        .map(|session| (session.name, session.is_current_session))
-                        .collect()
-                })
-                .unwrap_or_default();
+            self.refresh_switch_list();
         }
         if page == Page::ManageSessions {
             self.refresh_sessions();
@@ -311,6 +304,50 @@ impl SpaceMenu {
         self.selected = 0;
         self.rendered = None;
         self.resize_popup();
+        self.schedule_session_refresh();
+    }
+
+    fn schedule_session_refresh(&mut self) {
+        if !self.session_refresh_pending
+            && matches!(self.page, Page::SessionsList | Page::ManageSessions)
+        {
+            self.session_refresh_pending = true;
+            set_timeout(1.0);
+        }
+    }
+
+    fn refresh_session_page(&mut self) -> bool {
+        self.session_refresh_pending = false;
+        match self.page {
+            Page::SessionsList => self.refresh_switch_list(),
+            Page::ManageSessions => {
+                // Keep feedback from the last action during a background refresh.
+                let status = self.session_status.take();
+                self.refresh_sessions();
+                self.session_status = status.or(self.session_status.take());
+            }
+            _ => return false,
+        }
+        self.resize_popup();
+        self.schedule_session_refresh();
+        true
+    }
+
+    fn refresh_switch_list(&mut self) {
+        if let Ok(snapshot) = get_session_list() {
+            let sessions: Vec<_> = snapshot
+                .live_sessions
+                .into_iter()
+                .map(|session| (session.name, session.is_current_session))
+                .collect();
+            if let Some((name, _)) = self.sessions.get(self.selected)
+                && let Some(index) = sessions.iter().position(|(other, _)| other == name)
+            {
+                self.selected = index;
+            }
+            self.sessions = sessions;
+            self.rendered = None;
+        }
     }
 
     fn close(&self) {
@@ -354,6 +391,7 @@ impl SpaceMenu {
             .unwrap_or_default();
         self.page = Page::ManageSessions;
         self.rendered = None;
+        self.schedule_session_refresh();
     }
 
     fn entries(&self) -> Vec<Entry> {
@@ -443,6 +481,7 @@ impl SpaceMenu {
                 ),
             ],
             Session => vec![
+                Entry::new('n', "New session", Description::NewSession, NewSession),
                 Entry::new(
                     's',
                     "Switch session…",
@@ -476,11 +515,10 @@ impl SpaceMenu {
                 .iter()
                 .enumerate()
                 .map(|(index, session)| {
-                    let status = if session.running { "Running" } else { "Exited" };
-                    let description = if session.running {
-                        Description::StopSession
-                    } else {
-                        Description::DeleteSession
+                    let (status, description) = match (session.name.as_str(), session.running) {
+                        (MAIN_SESSION, _) => ("Managed", Description::ProtectedSession),
+                        (_, true) => ("Running", Description::StopSession),
+                        (_, false) => ("Exited", Description::DeleteSession),
                     };
                     let mut entry = Entry::live(
                         index,
@@ -698,6 +736,7 @@ enum Command {
     Floating,
     ClosePane,
     NewTab,
+    NewSession,
     FocusTab(usize),
     FocusSession(usize),
     OpenManagedSession(usize),
@@ -735,6 +774,7 @@ impl Command {
             Self::NewTab => {
                 new_tab(None::<&str>, None);
             }
+            Self::NewSession => switch_session(None),
             Self::FocusTab(id) => {
                 if let Some(tab) = tabs.iter().find(|tab| tab.tab_id == id) {
                     switch_tab_to(tab.position as u32 + 1);

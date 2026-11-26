@@ -5,6 +5,9 @@ import http.cookiejar
 import os
 import re
 import shutil
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -76,7 +79,68 @@ def smoke(binary, root):
         opener.chmod(0o700)
 
     server = None
+    main_socket = None
+    created = None
     try:
+        server = subprocess.Popen(
+            [str(binary), "service", "--listen", "127.0.0.1:0", "--cert", "cert.pem",
+             "--key", "key.pem", "--token-file", "token"],
+            cwd=root, env=env, stderr=subprocess.PIPE, text=True,
+        )
+        listening = server.stderr.readline()
+        assert listening.startswith("erhu service listening on 127.0.0.1:"), listening
+        port = listening.strip().rsplit(":", 1)[1]
+        remote_args = ["--port", port, "--ca", str(root / "cert.pem")]
+
+        def remote_sessions():
+            return run(binary, "remote-ls", "127.0.0.1", *remote_args,
+                       "--token-file", "token").stdout.splitlines()
+
+        def peer_pid(path):
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.connect(str(path))
+                credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                return struct.unpack("3i", credentials)[0]
+
+        def find_main_socket(previous_pid=None):
+            for entry in (root / "socket").rglob("*"):
+                if entry.is_socket() and re.fullmatch(r"[0-9a-f]{12}", entry.name):
+                    try:
+                        if peer_pid(entry) != previous_pid:
+                            return entry
+                    except OSError:
+                        continue
+            return None
+
+        assert remote_sessions() == ["main"]
+        assert run(binary, "kill-session", "main", check=False).returncode != 0
+        (root / "wrong-token").write_text(os.urandom(32).hex())
+        rejected = run(binary, "remote-ls", "127.0.0.1", *remote_args,
+                       "--token-file", "wrong-token", check=False)
+        assert rejected.returncode != 0 and "session list rejected" in rejected.stderr
+        main_socket = wait(find_main_socket)
+        previous_pid = peer_pid(main_socket)
+        os.kill(previous_pid, signal.SIGKILL)
+        main_socket = wait(lambda: find_main_socket(previous_pid))
+        wait(lambda: remote_sessions() == ["main"])
+
+        tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", "default", str(binary),
+             "connect", "127.0.0.1", *remote_args, "--token-file", str(root / "token"))
+        wait(lambda: re.search(r"SPC\s+main\b", capture("default")))
+        tmux("send-keys", "-t", "default", "C-d")
+        shown("default", "Commands")
+        tmux("send-keys", "-t", "default", "e", "m")
+        shown("default", "Managed  ·  main")
+        tmux("send-keys", "-t", "default", "x")
+        shown("default", "cannot be stopped")
+        tmux("send-keys", "-t", "default", "Escape")
+        wait(lambda: "Manage sessions" not in capture("default"))
+        tmux("send-keys", "-t", "default", "C-d")
+        shown("default", "Commands")
+        tmux("send-keys", "-t", "default", "e", "n")
+        created = wait(lambda: next((name for name in remote_sessions() if name != "main"), None))
+        tmux("kill-session", "-t", "default")
+
         tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", "host", str(binary),
              "--config", str(cfg), "attach", "--create", "files-smoke")
         shown("host", "Ctrl-D")
@@ -88,15 +152,6 @@ def smoke(binary, root):
         tmux("send-keys", "-t", "host", "C-u")
         outside = run(env["SHELL"], "-c", "command -v erhu-get", check=False)
         assert "/erhu-get" not in outside.stdout, outside.stdout
-        server = subprocess.Popen(
-            [str(binary), "service", "--listen", "127.0.0.1:0", "--cert", "cert.pem",
-             "--key", "key.pem", "--token-file", "token"],
-            cwd=root, env=env, stderr=subprocess.PIPE, text=True,
-        )
-        listening = server.stderr.readline()
-        assert listening.startswith("erhu service listening on 127.0.0.1:"), listening
-        port = listening.strip().rsplit(":", 1)[1]
-
         def connect(name, destination, *flags):
             tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", name, "env",
                  f"PATH={openers}:{env['PATH']}",
@@ -179,15 +234,26 @@ def smoke(binary, root):
         downloaded = root / "receive" / "after-switch.txt"
         wait(downloaded.is_file)
         assert downloaded.read_text() == "routed to switched session"
-        print("Shell completion, directory transfer, targeted preview, and file routing after session switch passed")
+        print("Default session, crash recovery, SPC creation, authenticated listing and file routing passed")
     except Exception:
-        for client in ("host", "desktop", "phone", "second"):
+        for client in ("default", "host", "desktop", "phone", "second"):
             print(f"{client}:\n{capture(client)}", file=sys.stderr)
+        if server is not None:
+            server.terminate()
+            _, errors = server.communicate(timeout=10)
+            print(errors, file=sys.stderr)
         raise
     finally:
         if server is not None:
             server.terminate()
             server.wait(timeout=10)
+        if main_socket is not None:
+            try:
+                os.kill(peer_pid(main_socket), signal.SIGTERM)
+            except OSError:
+                pass
+        if created is not None:
+            run(binary, "kill-session", created, check=False)
         run(binary, "kill-session", "files-smoke", check=False)
         run(binary, "kill-session", "files-other", check=False)
         tmux("kill-server", check=False)

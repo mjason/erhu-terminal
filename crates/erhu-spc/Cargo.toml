@@ -18,6 +18,7 @@ path = "src/launcher_main.rs"
 required-features = ["wasm-plugin"]
 
 [dependencies]
+erhu-protocol.workspace = true
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 

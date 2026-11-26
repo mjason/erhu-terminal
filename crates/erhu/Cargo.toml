@@ -6,7 +6,7 @@ publish.workspace = true
 
 [features]
 default = ["embedded-zellij"]
-embedded-zellij = ["dep:zellij"]
+embedded-zellij = ["dep:zellij", "dep:zellij-utils"]
 
 [dependencies]
 anyhow.workspace = true
@@ -14,3 +14,4 @@ clap.workspace = true
 erhu-quic.workspace = true
 tokio.workspace = true
 zellij = { workspace = true, optional = true }
+zellij-utils = { workspace = true, optional = true }

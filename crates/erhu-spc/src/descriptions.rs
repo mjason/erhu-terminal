@@ -23,10 +23,12 @@ pub enum Description {
     NewTab,
     TabList,
     SessionList,
+    NewSession,
     FocusSession,
     ManageSessions,
     StopSession,
     DeleteSession,
+    ProtectedSession,
     Detach,
     FocusPane,
     FocusTab,
@@ -75,6 +77,10 @@ impl Description {
             Self::NewTab => ("new-tab", "Start a new tab with a terminal and focus it."),
             Self::TabList => ("tab-list", "Choose a tab from the current session."),
             Self::SessionList => ("session-list", "Choose a running Erhu session."),
+            Self::NewSession => (
+                "new-session",
+                "Create and switch to a session with a generated name.",
+            ),
             Self::FocusSession => (
                 "focus-session",
                 "Switch this client to the selected session.",
@@ -90,6 +96,10 @@ impl Description {
             Self::DeleteSession => (
                 "delete-session",
                 "Enter restores. Press x or Delete to remove the saved session.",
+            ),
+            Self::ProtectedSession => (
+                "protected-session",
+                "Erhu manages main. Enter connects to it.",
             ),
             Self::Detach => (
                 "detach",
@@ -165,10 +175,12 @@ mod tests {
             Description::NewTab,
             Description::TabList,
             Description::SessionList,
+            Description::NewSession,
             Description::FocusSession,
             Description::ManageSessions,
             Description::StopSession,
             Description::DeleteSession,
+            Description::ProtectedSession,
             Description::Detach,
             Description::FocusPane,
             Description::FocusTab,
