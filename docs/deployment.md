@@ -118,7 +118,7 @@ credentials="${XDG_CONFIG_HOME:-$HOME/.config}/erhu/credentials"
 
 升级时先在服务端和客户端准备同一版本，执行新版包中的 `./install.sh`，再重启服务。安装器使用同目录原子替换，保留 `erhu.previous`。回滚时运行 `./install.sh "$HOME/.local/bin/erhu.previous"` 再重启。系统安装使用 `sudo ./install.sh --system /usr/local/bin/erhu.previous`。
 
-服务重启会断开远程连接，可以重跑 `erhu connect`。Erhu 的 systemd 用户单元使用 `KillMode=process`，会话进程在服务重启时继续运行。已有会话会继续使用原来加载的 Zellij 和插件，新会话使用新版。升级旧部署时，用新版 `deploy/erhu.service` 更新用户单元，再运行 `systemctl --user daemon-reload` 后重启。
+Erhu 的 systemd 用户单元使用 `KillMode=control-group`。停止或重启会结束服务创建的会话及其窗格进程，远程连接也会断开。服务启动后会创建新的 `main`，可以重跑 `erhu connect` 进入。升级旧部署时，先用新版 `deploy/erhu.service` 更新用户单元，执行 `systemctl --user daemon-reload`，再重启服务。
 
 ## 发布到 GitHub
 

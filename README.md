@@ -99,7 +99,7 @@ erhu remote-ls server.example.com --ca ca.pem --token-file .erhu-local/token
 erhu connect server.example.com work --ca ca.pem --token-file .erhu-local/token
 ```
 
-默认监听地址是 `127.0.0.1:28473`。客户端断线时退出本次 attach，重跑 `erhu connect` 可以重新接入。跨 `erhu service` 重启保留会话时，让会话和服务分别由独立进程或服务单元托管。
+默认监听地址是 `127.0.0.1:28473`。客户端断线时退出本次 attach，重跑 `erhu connect` 可以重新接入。用 systemd 重启服务时，服务创建的会话及其窗格进程会一起退出，服务启动后会创建新的 `main`。
 
 ## 文件传输与网页预览
 
@@ -139,6 +139,6 @@ cargo build --release --locked -p erhu
 erhu --version
 ```
 
-先在服务端和客户端构建同一个版本，再停止并重启旧的 `erhu service`，用新客户端重连。重启服务会断开远端连接。会话和服务是独立进程，仍在运行的会话由原来的 Zellij 进程持有。升级内嵌 Zellij 或更换默认布局和插件时，开启新会话使用新版本。
+先在服务端和客户端构建同一个版本，再按部署指南更新 systemd 单元并重启服务。重启会断开远端连接并结束服务创建的会话。重新连接即可进入新版服务创建的 `main`。
 
 制作正式发行版时更新 workspace 版本并打 Git 标签，为每个平台发布对应二进制和校验和。保留上一版二进制，回滚时切回它并重启服务。应用版本号和 QUIC ALPN 分别管理。改变线上帧格式时同步更新协议文档和客户端。
