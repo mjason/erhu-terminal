@@ -3,10 +3,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use erhu_protocol::TAKEN_OVER;
 use quinn::Connection;
 use tokio::io::{self, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -14,22 +16,39 @@ use super::wire::{self, Request};
 use crate::input_method::{Registry, SIGNAL};
 
 #[derive(Clone, Default)]
-pub struct Hub(Arc<Mutex<Clients>>);
+pub struct Hub {
+    clients: Arc<Mutex<Clients>>,
+    takeover: Arc<AsyncMutex<()>>,
+}
 
 #[derive(Default)]
 struct Clients {
     next: u64,
-    peers: BTreeMap<String, (PathBuf, Connection)>,
+    peers: BTreeMap<String, Peer>,
+}
+
+#[derive(Clone)]
+struct Peer {
+    status_socket: PathBuf,
+    connection: Connection,
+    ended: watch::Receiver<()>,
 }
 
 pub struct Registration {
     pub id: String,
     hub: Hub,
+    _ended: watch::Sender<()>,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.hub.0.lock().unwrap().peers.remove(&self.id);
+        self.hub.clients.lock().unwrap().peers.remove(&self.id);
+    }
+}
+
+impl Registration {
+    pub async fn takeover(&self) -> Result<u16> {
+        self.hub.takeover(&self.id).await
     }
 }
 
@@ -40,7 +59,7 @@ impl Hub {
         name: Option<&str>,
         connection: Connection,
     ) -> Result<Registration> {
-        let mut clients = self.0.lock().unwrap();
+        let mut clients = self.clients.lock().unwrap();
         let id = if let Some(name) = name {
             ensure!(
                 !clients.peers.contains_key(name),
@@ -56,20 +75,106 @@ impl Hub {
                 }
             }
         };
-        clients
-            .peers
-            .insert(id.clone(), (status_socket, connection));
+        let (ended_tx, ended) = watch::channel(());
+        clients.peers.insert(
+            id.clone(),
+            Peer {
+                status_socket,
+                connection,
+                ended,
+            },
+        );
         Ok(Registration {
             id,
             hub: self.clone(),
+            _ended: ended_tx,
         })
+    }
+
+    async fn takeover(&self, id: &str) -> Result<u16> {
+        let _takeover = self
+            .takeover
+            .try_lock()
+            .context("another takeover is in progress")?;
+        let (requester, peers) = {
+            let clients = self.clients.lock().unwrap();
+            let requester = clients
+                .peers
+                .get(id)
+                .context("client is no longer attached")?
+                .clone();
+            let peers: Vec<_> = clients
+                .peers
+                .iter()
+                .filter(|(peer_id, peer)| {
+                    *peer_id != id && peer.connection.close_reason().is_none()
+                })
+                .map(|(_, peer)| peer.clone())
+                .collect();
+            (requester, peers)
+        };
+        let session = timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(session) = crate::session_status::current(&requester.status_socket).await
+                    && !session.is_empty()
+                {
+                    break session;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .context("terminal is still attaching")?;
+
+        let mut lookups = JoinSet::new();
+        for peer in peers {
+            lookups.spawn(async move {
+                let session = crate::session_status::current(&peer.status_socket).await?;
+                Ok::<_, anyhow::Error>((session, peer))
+            });
+        }
+        let mut victims = Vec::new();
+        while let Some(result) = lookups.join_next().await {
+            if let Ok(Ok((name, peer))) = result
+                && name == session
+            {
+                victims.push(peer);
+            }
+        }
+        ensure!(
+            crate::session_status::current(&requester.status_socket).await? == session,
+            "client switched sessions during takeover"
+        );
+
+        let count = u16::try_from(victims.len())?;
+        for peer in &victims {
+            peer.connection
+                .close(TAKEN_OVER.into(), b"session taken over by another client");
+        }
+        timeout(Duration::from_secs(3), async {
+            for mut peer in victims {
+                // The registration is dropped only after the bridge has stopped its Zellij client.
+                let _ = peer.ended.changed().await;
+            }
+        })
+        .await
+        .context("other clients are still disconnecting")?;
+        Ok(count)
     }
 
     async fn target(&self, request: &Request) -> Result<Connection> {
         let mut lookups = JoinSet::new();
         {
-            let clients = self.0.lock().unwrap();
-            for (id, (status_socket, connection)) in &clients.peers {
+            let clients = self.clients.lock().unwrap();
+            for (
+                id,
+                Peer {
+                    status_socket,
+                    connection,
+                    ..
+                },
+            ) in &clients.peers
+            {
                 if request.target.as_ref().is_some_and(|target| target != id)
                     || connection.close_reason().is_some()
                 {

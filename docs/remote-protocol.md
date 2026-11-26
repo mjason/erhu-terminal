@@ -32,6 +32,8 @@
 | 8 | `Error` | 服务端 → 客户端 | UTF-8 错误文字 |
 | 11 | `AttachWithInputMethod` | 客户端 → 服务端 | 与 `Attach` 相同，声明接收输入法事件 |
 | 12 | `InputMethod` | 服务端 → 客户端 | 1 字节操作码，接 32 字节 ASCII 十六进制作用域 ID |
+| 13 | `Takeover` | 客户端 → 服务端 | 大端 UInt32 请求 ID，接大端 UInt16 列数和行数 |
+| 14 | `TakeoverResult` | 服务端 → 客户端 | 大端 UInt32 请求 ID、UInt8 状态、大端 UInt16 分离数量、可选 UTF-8 错误文字 |
 
 `Attach` 中会话名从偏移 36 开始。会话名可为零字节，代表默认会话 `main`。空会话名后可直接追加 `00` 和客户端名。非空会话名和可选客户端名各为 1～64 个 ASCII 字母、数字、连字符或下划线，首字符为字母或数字。无客户端名时省略整个后缀。客户端名在同一服务的在线连接中唯一。服务端未收到名字时分配 `client-N`。窗口维度各为 1～1000 个字符格。
 
@@ -67,6 +69,23 @@ Exit    07 00 00 00 04 00 00 00 00
 Swift 客户端在主线程处理该帧，只对当前拥有键盘焦点的终端应用输入源变更。保存和恢复都在客户端完成。对 AppKit 文本输入上下文可以使用输入源 ID 标识用户选中的输入法。终端渲染器继续只接收 `Output` 数据。 [Apple 输入源文档](https://developer.apple.com/documentation/appkit/nstextinputcontext/selectedkeyboardinputsource)
 
 命令行客户端可用 `erhu connect … --input-method-hook /绝对路径/ime-hook` 验证流程。Erhu 调用本机脚本，传入 `ascii ID` 或 `restore ID`。脚本保存本机输入源并负责切换。嵌入的 Zellij 使用默认启用的 OSC 8 功能，将 SPC 作用域路由到正确的客户端连接。若在 Zellij 配置关闭 OSC 8，客户端可以手动切换输入法。
+
+## 接管并重绘
+
+桌面端点击接管时，在当前已收到 `Ready` 的终端流上发送 `Takeover`（ID 13）。会话由服务端根据发起方当前实际附加的会话确定，包含通过 SPC 切换后的会话。payload 先放一个客户端生成的 4 字节大端请求 ID，再放与 `Resize` 同样的 4 字节窗口尺寸。客户端可用请求 ID 将回复对应到本次点击。
+
+服务端让同一会话中其他经 Erhu QUIC 附加的客户端分离，等待桥接进程退出，再向当前终端应用请求尺寸并通知 Zellij。会话和窗格中的程序继续运行。被分离客户端收到 QUIC 应用关闭码 `0x4552`，可提示“会话已被另一台设备接管”，并等待用户主动重连。
+
+`TakeoverResult`（ID 14）状态 `00` 表示成功，附带已分离客户端数量，payload 恰好 7 字节。状态 `01` 带 UTF-8 错误文字，分离数量置零。失败也可能发生在部分客户端已经分离之后。接管期间可能收到普通 `Output`。客户端继续把 `Output` 交给终端渲染器，收到结果时保留当前缓冲区。Zellij 在标签页尺寸变化时自行重绘。重连或新附加的客户端仍可重新参与尺寸计算。
+
+直接通过 SSH 或本机附加的 Zellij 客户端由 Zellij 管理。在 SPC 中按 `e`、`t` 可调用 Zellij 的原生操作，分离当前会话的其他客户端。命令行也可用 `erhu connect … --takeover` 验证 QUIC 接管。
+
+请求示例为 ID `42`，窗口 153 列 × 44 行。响应示例表示分离了一个客户端。
+
+```text
+Takeover        0d 00 00 00 08  00 00 00 2a 00 99 00 2c
+TakeoverResult  0e 00 00 00 07  00 00 00 2a 00 00 01
+```
 
 ## 会话查询
 

@@ -514,6 +514,7 @@ impl SpaceMenu {
                     Menu(ManageSessions),
                 ),
                 Entry::new('d', "Detach", Description::Detach, Detach),
+                Entry::new('t', "Take over session", Description::Takeover, Takeover),
             ],
             SessionsList => self
                 .sessions
@@ -762,6 +763,7 @@ enum Command {
     CancelSessionAction,
     ExecuteSessionAction,
     Detach,
+    Takeover,
 }
 
 impl Command {
@@ -800,6 +802,7 @@ impl Command {
                 }
             }
             Self::Detach => detach(),
+            Self::Takeover => disconnect_other_clients(),
         }
     }
 }

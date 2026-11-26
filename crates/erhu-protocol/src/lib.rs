@@ -9,6 +9,7 @@ pub const HEADER_LEN: usize = 5;
 pub const MAIN_SESSION: &str = "main";
 pub const INPUT_METHOD_SCOPE_LEN: usize = 32;
 pub const INPUT_METHOD_MARKER: &str = "\x1b]8;;erhu-ime:";
+pub const TAKEN_OVER: u32 = 0x4552;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +26,8 @@ pub enum Kind {
     SessionList = 10,
     AttachWithInputMethod = 11,
     InputMethod = 12,
+    Takeover = 13,
+    TakeoverResult = 14,
 }
 
 impl TryFrom<u8> for Kind {
@@ -44,8 +47,72 @@ impl TryFrom<u8> for Kind {
             10 => Ok(Self::SessionList),
             11 => Ok(Self::AttachWithInputMethod),
             12 => Ok(Self::InputMethod),
+            13 => Ok(Self::Takeover),
+            14 => Ok(Self::TakeoverResult),
             _ => Err(invalid("unknown frame type")),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Takeover {
+    pub id: u32,
+    pub size: Size,
+}
+
+impl Takeover {
+    pub fn encode(self) -> [u8; 8] {
+        let [a, b, c, d] = self.id.to_be_bytes();
+        let [e, f, g, h] = self.size.encode();
+        [a, b, c, d, e, f, g, h]
+    }
+
+    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let (id, size) = bytes
+            .split_first_chunk::<4>()
+            .ok_or_else(|| invalid("missing takeover request ID"))?;
+        Ok(Self {
+            id: u32::from_be_bytes(*id),
+            size: Size::decode(size)?,
+        })
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct TakeoverResult<'a> {
+    pub id: u32,
+    pub detached: u16,
+    pub error: Option<&'a str>,
+}
+
+impl<'a> TakeoverResult<'a> {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(self.id.to_be_bytes());
+        bytes.push(u8::from(self.error.is_some()));
+        bytes.extend(self.detached.to_be_bytes());
+        if let Some(error) = self.error {
+            bytes.extend(error.as_bytes());
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &'a [u8]) -> io::Result<Self> {
+        let ([a, b, c, d, status, count_hi, count_lo], tail) = bytes
+            .split_first_chunk::<7>()
+            .ok_or_else(|| invalid("incomplete takeover result"))?;
+        let error = match *status {
+            0 if tail.is_empty() => None,
+            1 if !tail.is_empty() => {
+                Some(std::str::from_utf8(tail).map_err(|_| invalid("invalid takeover error"))?)
+            }
+            _ => return Err(invalid("invalid takeover status")),
+        };
+        Ok(Self {
+            id: u32::from_be_bytes([*a, *b, *c, *d]),
+            detached: u16::from_be_bytes([*count_hi, *count_lo]),
+            error,
+        })
     }
 }
 
@@ -266,5 +333,33 @@ mod tests {
             assert_eq!(request.session, MAIN_SESSION);
             assert_eq!(request.client, client);
         }
+    }
+
+    #[test]
+    fn takeover_carries_dimensions_and_a_correlated_result() {
+        let request = Takeover {
+            id: 42,
+            size: Size {
+                cols: 153,
+                rows: 44,
+            },
+        };
+        assert_eq!(request.encode(), [0, 0, 0, 42, 0, 153, 0, 44]);
+        assert_eq!(Takeover::decode(&request.encode()).unwrap(), request);
+        assert!(Takeover::decode(&[0; 8]).is_err());
+
+        let result = TakeoverResult {
+            id: 42,
+            detached: 1,
+            error: None,
+        };
+        assert_eq!(result.encode(), [0, 0, 0, 42, 0, 0, 1]);
+        assert_eq!(TakeoverResult::decode(&result.encode()).unwrap(), result);
+        let result = TakeoverResult {
+            id: 42,
+            detached: 0,
+            error: Some("another takeover is in progress"),
+        };
+        assert_eq!(TakeoverResult::decode(&result.encode()).unwrap(), result);
     }
 }

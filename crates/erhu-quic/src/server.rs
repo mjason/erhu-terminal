@@ -5,19 +5,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use erhu_protocol::{Attach, InputMethod, Kind, MAX_PAYLOAD, Size, TOKEN_LEN};
+use erhu_protocol::{
+    Attach, InputMethod, Kind, MAX_PAYLOAD, Size, TOKEN_LEN, Takeover, TakeoverResult,
+};
 use erhu_tty::{TerminalIo, spawn_pty};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use subtle::ConstantTimeEq;
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::{
     TERMINAL_TYPE,
-    files::{broker::Hub, runtime::Socket},
+    files::{
+        broker::{Hub, Registration},
+        runtime::Socket,
+    },
     input_method::{MarkerFilter, Registry, Scope},
     read_token,
     sessions::{self, RunningSessions},
@@ -156,7 +161,8 @@ async fn handle(
         .rand_bytes(8)
         .tempdir_in(crate::files::runtime::directory()?)?;
     let status_socket = status.path().join("session");
-    let registration = match hub.register(status_socket.clone(), request.client, connection) {
+    let registration = match hub.register(status_socket.clone(), request.client, connection.clone())
+    {
         Ok(registration) => registration,
         Err(error) => {
             stream::send(&mut send, Kind::Error, error.to_string().as_bytes()).await?;
@@ -181,26 +187,44 @@ async fn handle(
     };
     stream::send(&mut send, Kind::Ready, registration.id.as_bytes()).await?;
 
-    let detached = {
+    let outcome = {
         // Keep the writer alive across a graceful detach. Cancelling a partial
         // frame and then writing Exit would corrupt the stream.
         let ime = (kind == Kind::AttachWithInputMethod).then_some(input_methods);
-        let outbound = send_output(&mut send, &pty, ime);
+        let (replies, receive_replies) = mpsc::channel(1);
+        let outbound = send_output(&mut send, &pty, ime, receive_replies);
         tokio::pin!(outbound);
-        tokio::select! {
-            inbound = receive_input(&mut recv, &pty) => {
-                inbound?;
-                // Kill only the attach client. Zellij owns the pane processes.
-                if child.try_wait()?.is_none() {
-                    child.kill().await?;
+        async {
+            tokio::select! {
+                error = connection.closed() => Err(error.into()),
+                inbound = receive_input(&mut recv, &pty, &registration, &replies) => {
+                    inbound?;
+                    // Kill only the attach client. Zellij owns the pane processes.
+                    if child.try_wait()?.is_none() {
+                        child.kill().await?;
+                    }
+                    timeout(Duration::from_secs(10), &mut outbound).await??;
+                    Ok(true)
                 }
-                timeout(Duration::from_secs(10), &mut outbound).await??;
-                true
+                result = &mut outbound => {
+                    result?;
+                    Ok(false)
+                }
             }
-            result = &mut outbound => {
-                result?;
-                false
+        }
+        .await
+    };
+    let detached = match outcome {
+        Ok(detached) => detached,
+        Err(error) => {
+            // Reap the Zellij attach child before announcing that this bridge is gone.
+            if child.try_wait()?.is_none() {
+                child.kill().await?;
             }
+            if connection.close_reason().is_some() {
+                return Ok(());
+            }
+            return Err(error);
         }
     };
     let status = child.wait().await?;
@@ -215,7 +239,17 @@ async fn handle(
     finish(&mut send).await
 }
 
-async fn receive_input(recv: &mut RecvStream, pty: &TerminalIo) -> Result<()> {
+struct TakeoverReply {
+    id: u32,
+    result: Result<u16>,
+}
+
+async fn receive_input(
+    recv: &mut RecvStream,
+    pty: &TerminalIo,
+    registration: &Registration,
+    replies: &mpsc::Sender<TakeoverReply>,
+) -> Result<()> {
     let mut payload = [0; MAX_PAYLOAD];
     loop {
         match stream::receive(recv, &mut payload).await? {
@@ -223,6 +257,16 @@ async fn receive_input(recv: &mut RecvStream, pty: &TerminalIo) -> Result<()> {
             (Kind::Resize, bytes) => {
                 let size = Size::decode(bytes)?;
                 pty.resize(size.cols, size.rows)?;
+            }
+            (Kind::Takeover, bytes) => {
+                let Takeover { id, size } = Takeover::decode(bytes)?;
+                let result = async {
+                    let count = registration.takeover().await?;
+                    pty.refresh_size(size.cols, size.rows)?;
+                    Ok(count)
+                }
+                .await;
+                replies.send(TakeoverReply { id, result }).await?;
             }
             (Kind::Detach, []) => return Ok(()),
             _ => bail!("unexpected client frame"),
@@ -234,12 +278,23 @@ async fn send_output(
     send: &mut SendStream,
     pty: &TerminalIo,
     input_methods: Option<&Registry>,
+    mut takeover_replies: mpsc::Receiver<TakeoverReply>,
 ) -> Result<()> {
     let mut payload = [0; MAX_PAYLOAD];
     let mut filter = MarkerFilter::default();
     let mut active = None::<(Scope, oneshot::Receiver<()>)>;
     loop {
         let read = tokio::select! {
+            Some(TakeoverReply { id, result }) = takeover_replies.recv() => {
+                let error = result.as_ref().err().map(ToString::to_string);
+                let response = TakeoverResult {
+                    id,
+                    detached: result.unwrap_or(0),
+                    error: error.as_deref(),
+                };
+                stream::send(send, Kind::TakeoverResult, &response.encode()).await?;
+                continue;
+            }
             _ = scope_closed(&mut active) => {
                 restore_input_method(send, &mut active).await?;
                 continue;

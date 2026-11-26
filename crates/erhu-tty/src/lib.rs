@@ -70,6 +70,19 @@ impl TerminalIo {
         ioctl_result(unsafe { libc::ioctl(self.fd().as_raw_fd(), libc::TIOCSWINSZ, &size) })
     }
 
+    pub fn refresh_size(&self, cols: u16, rows: u16) -> io::Result<()> {
+        if self.size()? == (cols, rows) {
+            // TIOCSWINSZ skips SIGWINCH when the bridge already has this size.
+            let group = unistd::tcgetpgrp(self.fd())?;
+            if group.as_raw() > 0 {
+                nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGWINCH)?;
+            }
+            Ok(())
+        } else {
+            self.resize(cols, rows)
+        }
+    }
+
     fn fd(&self) -> BorrowedFd<'_> {
         self.0.get_ref().as_fd()
     }

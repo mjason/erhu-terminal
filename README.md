@@ -44,6 +44,7 @@ cargo fmt --all --check
 | `SPC e n` | 创建并切换到一个自动命名的新会话 |
 | `SPC e s` | 从运行中的会话列表切换当前客户端 |
 | `SPC e m` | 打开会话管理界面 |
+| `SPC e t` | 接管当前会话，分离其他附加客户端 |
 | `SPC e d` | 从会话分离 |
 
 分离后可用同名重新连接，运行中的程序和窗格都保留。退出最后一个终端会结束该会话，服务运行时会自动重建 `main`。Erhu 默认关闭布局自动保存，同名新会话按默认布局启动。旧版本已有的快照仍可能在 `erhu list-sessions` 中显示为 `EXITED`，可以用 `erhu delete-session <会话名>` 清理对应的旧快照。
@@ -98,6 +99,8 @@ erhu connect server.example.com --port 28473 \
 erhu remote-ls server.example.com --ca ca.pem --token-file .erhu-local/token
 erhu connect server.example.com work --ca ca.pem --token-file .erhu-local/token
 ```
+
+同一标签页中的多个可写客户端会共同约束其尺寸。使用 `erhu connect … --takeover` 可以分离同一会话中的其他 Erhu 远端客户端，再以当前终端尺寸重绘。桌面客户端接入见 [接管协议](docs/remote-protocol.md#接管并重绘)。
 
 默认监听地址是 `127.0.0.1:28473`。客户端断线时退出本次 attach，重跑 `erhu connect` 可以重新接入。用 systemd 重启服务时，服务创建的会话及其窗格进程会一起退出，服务启动后会创建新的 `main`。
 

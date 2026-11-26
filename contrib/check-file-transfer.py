@@ -283,9 +283,25 @@ def smoke(binary, root):
         downloaded = root / "receive" / "after-switch.txt"
         wait(downloaded.is_file)
         assert downloaded.read_text() == "routed to switched session"
-        print("SPC input method lifecycle, session recovery, authenticated listing and file routing passed")
+
+        tmux("resize-window", "-t", "desktop", "-x", "34", "-y", "26")
+        shell(r"""while [ "$(stty size | cut -d ' ' -f 2)" != 34 ]; do sleep .05; done; printf 'GEOMETRY=%s\n' "$(stty size)" """, "desktop")
+        wait(lambda: re.search(r"^GEOMETRY=\d+ 34$", capture("desktop"), re.MULTILINE))
+        shell("export ERHU_PROBE=ok; echo ERHU_PROBE_READY", "desktop")
+        wait(lambda: re.search(r"^ERHU_PROBE_READY$", capture("second"), re.MULTILINE))
+        tmux("kill-session", "-t", "second")
+        tmux("new-session", "-d", "-x", "153", "-y", "44", "-s", "takeover", str(binary),
+             "connect", "127.0.0.1", "files-other", "--takeover", *remote_args,
+             "--token-file", str(root / "token"))
+        wait(lambda: "desktop" not in tmux("list-sessions", "-F", "#{session_name}").splitlines())
+        shown("takeover", "files-other")
+        shell(r"""while [ "$(stty size | cut -d ' ' -f 2)" != 153 ]; do sleep .05; done; printf 'TAKEOVER=%s:%s\n' "$ERHU_PROBE" "$(stty size)" """, "takeover")
+        wait(lambda: re.search(r"^TAKEOVER=ok:\d+ 153$", capture("takeover"), re.MULTILINE))
+        assert "erhu takeover:" not in capture("takeover")
+        shown("phone", "files-smoke")
+        print("Input method, session recovery, file routing and takeover from 34 to 153 columns passed")
     except Exception:
-        for client in ("default", "observer", "host", "desktop", "phone", "second"):
+        for client in ("default", "observer", "host", "desktop", "phone", "second", "takeover"):
             print(f"{client}:\n{capture(client)}", file=sys.stderr)
         if server is not None:
             server.terminate()

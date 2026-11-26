@@ -52,6 +52,10 @@ fn cli() -> Command {
                     "open-preview",
                     "Open authorized previews in the local browser",
                 ))
+                .arg(flag(
+                    "takeover",
+                    "Detach other Erhu remote clients in the same session",
+                ))
                 .arg(optional_path(
                     "input-method-hook",
                     "Run a local hook for SPC input method changes",
@@ -202,6 +206,7 @@ fn run_remote(command: &str, mut args: ArgMatches) -> Result<i32> {
                     session: required(&mut args, "session"),
                     name: args.remove_one("name"),
                     input_method_hook: args.remove_one("input-method-hook"),
+                    takeover: args.get_flag("takeover"),
                     files: erhu_quic::files::ClientOptions {
                         receive_dir: args.remove_one("receive-dir"),
                         upload: args.remove_one("upload"),

@@ -29,6 +29,7 @@ pub enum Description {
     StopSession,
     DeleteSession,
     ProtectedSession,
+    Takeover,
     Detach,
     FocusPane,
     FocusTab,
@@ -100,6 +101,10 @@ impl Description {
             Self::ProtectedSession => (
                 "protected-session",
                 "Erhu manages main. Enter connects to it.",
+            ),
+            Self::Takeover => (
+                "takeover",
+                "Disconnect all other clients from this session.",
             ),
             Self::Detach => (
                 "detach",
@@ -181,6 +186,7 @@ mod tests {
             Description::StopSession,
             Description::DeleteSession,
             Description::ProtectedSession,
+            Description::Takeover,
             Description::Detach,
             Description::FocusPane,
             Description::FocusTab,

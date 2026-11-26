@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use erhu_protocol::{Attach, InputMethod, Kind, MAX_PAYLOAD, Size};
+use erhu_protocol::{Attach, InputMethod, Kind, MAX_PAYLOAD, Size, Takeover, TakeoverResult};
 use erhu_tty::{LocalTerminal, TerminalIo};
 use quinn::{Endpoint, RecvStream, SendStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -25,6 +25,7 @@ pub struct Connect {
     pub name: Option<String>,
     pub files: files::ClientOptions,
     pub input_method_hook: Option<PathBuf>,
+    pub takeover: bool,
 }
 
 pub async fn connect(config: Connect) -> Result<i32> {
@@ -57,6 +58,13 @@ pub async fn connect(config: Connect) -> Result<i32> {
         }
         (Kind::Error, message) => bail!("{}", String::from_utf8_lossy(message)),
         _ => bail!("expected attach response"),
+    }
+    if config.takeover {
+        let request = Takeover {
+            id: 1,
+            size: size(&terminal.io)?,
+        };
+        stream::send(&mut send, Kind::Takeover, &request.encode()).await?;
     }
 
     let mut file_tasks = JoinSet::new();
@@ -175,6 +183,11 @@ async fn receive_output(
         match stream::receive(recv, &mut payload).await? {
             (Kind::Output, bytes) => terminal.write_all(bytes).await?,
             (Kind::InputMethod, bytes) => input_method.handle(InputMethod::decode(bytes)?).await,
+            (Kind::TakeoverResult, bytes) => {
+                if let Some(error) = TakeoverResult::decode(bytes)?.error {
+                    eprintln!("\rerhu takeover: {error}\r");
+                }
+            }
             (Kind::Exit, &[a, b, c, d]) => return Ok(i32::from_be_bytes([a, b, c, d])),
             (Kind::Error, message) => bail!("{}", String::from_utf8_lossy(message)),
             _ => bail!("unexpected server frame"),
