@@ -26,7 +26,7 @@ cargo fmt --all --check
 
 ## Erhu 主题和 SPC 菜单
 
-新会话默认使用 Erhu 深色主题。底栏左侧显示标签编号、前台进程图标和名称，右侧显示 SPC 快捷键及会话名。窄窗口优先保留快捷键提示。默认标签名随前台进程更新，手动设置的名称会保留。图标使用 Nerd Font，可在 [layout.kdl](crates/erhu/assets/layout.kdl) 将 `tab_process_icons` 改为 `"ascii"`。配色可在 [config.kdl](crates/erhu/assets/config.kdl) 调整。
+新会话默认使用 Erhu 深色主题。底栏左侧显示标签编号、前台进程图标和名称，右侧显示资源摘要、SPC 快捷键及会话名。窄窗口优先保留快捷键提示。默认标签名随前台进程更新，手动设置的名称会保留。图标使用 Nerd Font，可在 [layout.kdl](crates/erhu/assets/layout.kdl) 将 `tab_process_icons` 改为 `"ascii"`。配色可在 [config.kdl](crates/erhu/assets/config.kdl) 调整。
 
 内嵌 WASM 基于 [zjstatus v0.25.0](https://github.com/dj95/zjstatus/releases/tag/v0.25.0)，应用 [Erhu 补丁](crates/erhu/assets/vendor/zjstatus-erhu.patch) 后执行 `cargo +stable build --locked --release --target wasm32-wasip1 --bin zjstatus` 即可重建。日常构建直接使用随源码提供的 WASM。上游 [MIT 许可证](crates/erhu/assets/vendor/zjstatus.LICENSE) 随源码提供。
 
@@ -37,6 +37,7 @@ cargo fmt --all --check
 | `SPC s` / `SPC v` | 向下 / 向右分屏 |
 | `SPC p` / `SPC t` | 从列表切换窗格 / 标签页 |
 | `SPC n` | 创建标签页 |
+| `SPC m` | 打开资源监控 |
 | `SPC w m h/j/k/l` | 将焦点移到左 / 下 / 上 / 右侧 pane |
 | `SPC w r g` / `SPC w r s` | 放大 / 缩小当前 pane |
 | `SPC w f` / `SPC w x` | 切换当前 pane 的全屏状态 / 关闭当前 pane |
@@ -48,6 +49,12 @@ cargo fmt --all --check
 | `SPC e d` | 从会话分离 |
 
 分离后可用同名重新连接，运行中的程序和窗格都保留。退出最后一个终端会结束该会话，服务运行时会自动重建 `main`。Erhu 默认关闭布局自动保存，同名新会话按默认布局启动。旧版本已有的快照仍可能在 `erhu list-sessions` 中显示为 `EXITED`，可以用 `erhu delete-session <会话名>` 清理对应的旧快照。
+
+## 资源监控
+
+底栏右侧显示 CPU、系统内存和可用的 NVIDIA GPU 利用率。空间不足时先隐藏资源摘要。按 `Ctrl-D`、`m` 打开浮动监控面板，查看每个逻辑 CPU 的利用率、内存和逐卡 GPU 指标。上下键或 `j`、`k` 滚动，`Esc` 或 `q` 关闭。也可以直接运行 `erhu stats`，或者用 `erhu stats --once` 打印一份快照。
+
+运行中的会话在同一用户的临时目录共用每秒更新的快照。Linux 通过 `/proc` 采集 CPU 和内存，有 NVIDIA 驱动时动态加载 NVML。没有独立显存指标的 NVIDIA GB10 显示共享系统内存。macOS 使用 Mach 接口提供每核 CPU 和内存，Apple Silicon 标记为统一内存。macOS 目前没有 GPU 利用率采集。通过 SSH 或 QUIC 打开远端会话时，监控显示远端机器的指标。
 
 ## 会话管理
 

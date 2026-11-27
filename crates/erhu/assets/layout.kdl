@@ -5,6 +5,8 @@ layout {
             plugin location="zellij:zjstatus" {
                 format_left   "#[bg=#1e1e2e] {tabs}"
                 format_right  "#[bg=#1e1e2e] #[fg=#89b4fa,bg=#363a4f,bold] Ctrl-D #[fg=#a6adc8,bg=#1e1e2e] SPC #[fg=#89b4fa,bg=#363a4f] {session} "
+                format_right_optional "{pipe_erhumetrics}"
+                pipe_erhumetrics_format "#[fg=#a6adc8,bg=#1e1e2e] {output} "
                 format_space  "#[bg=#1e1e2e]"
                 format_hide_on_overlength "true"
                 format_precedence "rlc"

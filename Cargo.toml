@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/erhu",
+    "crates/erhu-metrics",
     "crates/erhu-protocol",
     "crates/erhu-quic",
     "crates/erhu-spc",

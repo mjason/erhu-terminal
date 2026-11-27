@@ -11,6 +11,7 @@ embedded-zellij = ["dep:zellij", "dep:zellij-utils"]
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+erhu-metrics = { path = "../erhu-metrics" }
 erhu-quic.workspace = true
 tokio.workspace = true
 zellij = { workspace = true, optional = true }

@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 use erhu_protocol::MAIN_SESSION;
-use zellij_tile::prelude::{actions::Action, *};
+use zellij_tile::prelude::{
+    actions::{Action, RunCommandAction},
+    *,
+};
 
 use crate::descriptions::{Description, Descriptions};
 use crate::input_method::InputMethod;
@@ -436,6 +439,7 @@ impl SpaceMenu {
                 Entry::new('n', "New tab", Description::NewTab, NewTab),
                 Entry::new('w', "Pane tools", Description::Panes, Menu(Windows)),
                 Entry::new('e', "Session", Description::Session, Menu(Session)),
+                Entry::new('m', "Resource monitor", Description::Metrics, Metrics),
             ],
             Windows => vec![
                 Entry::new('m', "Move focus", Description::MoveFocus, Menu(PaneFocus)),
@@ -764,6 +768,7 @@ enum Command {
     ExecuteSessionAction,
     Detach,
     Takeover,
+    Metrics,
 }
 
 impl Command {
@@ -803,6 +808,32 @@ impl Command {
             }
             Self::Detach => detach(),
             Self::Takeover => disconnect_other_clients(),
+            Self::Metrics => {
+                if let Some(executable) = std::env::var_os("ERHU_EXECUTABLE") {
+                    run_action(
+                        Action::NewFloatingPane {
+                            command: Some(RunCommandAction {
+                                command: executable.into(),
+                                args: vec!["stats".into()],
+                                ..Default::default()
+                            }),
+                            pane_name: Some("Resource monitor".into()),
+                            coordinates: FloatingPaneCoordinates::new(
+                                Some("10%".into()),
+                                Some("10%".into()),
+                                Some("80%".into()),
+                                Some("80%".into()),
+                                None,
+                                None,
+                            ),
+                            near_current_pane: false,
+                            no_focus: false,
+                            tab_id: None,
+                        },
+                        BTreeMap::new(),
+                    );
+                }
+            }
         }
     }
 }

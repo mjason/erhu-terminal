@@ -30,6 +30,7 @@ pub enum Description {
     DeleteSession,
     ProtectedSession,
     Takeover,
+    Metrics,
     Detach,
     FocusPane,
     FocusTab,
@@ -105,6 +106,10 @@ impl Description {
             Self::Takeover => (
                 "takeover",
                 "Disconnect all other clients from this session.",
+            ),
+            Self::Metrics => (
+                "metrics",
+                "View CPU usage by logical core, system memory, and supported GPUs.",
             ),
             Self::Detach => (
                 "detach",
@@ -187,6 +192,7 @@ mod tests {
             Description::DeleteSession,
             Description::ProtectedSession,
             Description::Takeover,
+            Description::Metrics,
             Description::Detach,
             Description::FocusPane,
             Description::FocusTab,

@@ -11,6 +11,11 @@ fn cli() -> Command {
         .version(env!("CARGO_PKG_VERSION"))
         .about("A Zellij distribution with QUIC remote access")
         .subcommand_required(true)
+        .subcommand(
+            Command::new("stats")
+                .about("Show this machine's CPU, memory, and GPU usage")
+                .arg(flag("once", "Print one sample and exit")),
+        )
         .subcommand(Command::new("sessions").about("Open the interactive session manager"))
         .subcommand(
             Command::new("service")
@@ -113,6 +118,14 @@ fn main() -> ExitCode {
                 .expect("required subcommand");
             run_remote(&command, args)
         }
+        Some("stats") => {
+            let (_, args) = cli()
+                .get_matches()
+                .remove_subcommand()
+                .expect("stats command");
+            erhu_metrics::show(args.get_flag("once")).map(|()| 0)
+        }
+        Some("__stats-worker") => run_stats_worker(args),
         Some("__file") => shell_file(args),
         Some("__input-method") => input_method_signal(args),
         Some("sessions") => {
@@ -138,6 +151,15 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_stats_worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<i32> {
+    let pid = args
+        .next()
+        .and_then(|pid| pid.to_str()?.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("missing metrics owner PID"))?;
+    erhu_metrics::run_worker(pid)?;
+    Ok(0)
 }
 
 fn input_method_signal(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<i32> {
@@ -344,6 +366,9 @@ async fn run_service(_args: ArgMatches) -> Result<i32> {
 #[cfg(feature = "embedded-zellij")]
 fn run_zellij() -> Result<i32> {
     protect_main_session()?;
+    let executable = std::env::current_exe()?;
+    // The Zellij server has not started any threads. Its WASI plugins inherit this path.
+    unsafe { std::env::set_var("ERHU_EXECUTABLE", executable) };
     if let Some(path) = std::env::var_os(erhu_quic::session_status::SOCKET_ENV) {
         // The attach process has not started any threads yet. Keep the private
         // reporting socket out of servers and shells it may subsequently spawn.

@@ -1,0 +1,16 @@
+[package]
+name = "erhu-metrics"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossterm = { version = "0.29", default-features = false, features = ["events"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"

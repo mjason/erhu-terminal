@@ -1,19 +1,31 @@
 diff --git a/src/bin/zjstatus.rs b/src/bin/zjstatus.rs
-index 0713b05..a27f514 100644
+index 0713b05..675f94b 100644
 --- a/src/bin/zjstatus.rs
 +++ b/src/bin/zjstatus.rs
-@@ -17,3 +17,3 @@ use zjstatus::{
+@@ -3,3 +3,9 @@ use zellij_tile::prelude::*;
+ use chrono::Local;
+-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
++use std::{
++    collections::BTreeMap,
++    io::{BufRead, BufReader, Read},
++    path::PathBuf,
++    sync::Arc,
++    time::{Instant, SystemTime, UNIX_EPOCH},
++};
+ use uuid::Uuid;
+@@ -17,3 +23,3 @@ use zjstatus::{
          swap_layout::SwapLayoutWidget,
 -        tabs::TabsWidget,
 +        tabs::{TabProcessIcons, TabsWidget, read_tab_processes},
          widget::Widget,
-@@ -34,2 +34,5 @@ struct State {
+@@ -34,2 +40,6 @@ struct State {
      focus_cwd_commands: Vec<String>,
 +    tab_process_icons: Option<TabProcessIcons>,
 +    tab_display_count: Option<usize>,
 +    status_pane_id: u32,
++    metrics_worker_requested: Option<Instant>,
      err: Option<anyhow::Error>,
-@@ -94,2 +97,11 @@ impl ZellijPlugin for State {
+@@ -94,2 +104,11 @@ impl ZellijPlugin for State {
              zjstatus::widgets::command::focus_cwd_command_names(&configuration);
 +        self.tab_process_icons = match configuration.get("tab_process_icons").map(String::as_str) {
 +            Some("nerd") => Some(TabProcessIcons::Nerd),
@@ -25,11 +37,11 @@ index 0713b05..a27f514 100644
 +            .and_then(|count| count.parse().ok());
 +        self.status_pane_id = get_plugin_ids().plugin_id;
          self.userspace_configuration = configuration;
-@@ -107,2 +119,3 @@ impl ZellijPlugin for State {
+@@ -107,2 +126,3 @@ impl ZellijPlugin for State {
              tabs: Vec::new(),
 +            tab_processes: BTreeMap::new(),
              sessions: Vec::new(),
-@@ -175,3 +188,6 @@ impl ZellijPlugin for State {
+@@ -175,3 +195,6 @@ impl ZellijPlugin for State {
 
 -        self.state.cols = cols;
 +        if self.state.cols != cols {
@@ -37,7 +49,9 @@ index 0713b05..a27f514 100644
 +            self.state.cols = cols;
 +        }
 
-@@ -383,2 +399,14 @@ impl State {
+@@ -382,3 +405,16 @@ impl State {
+                 set_timeout(REFRESH_INTERVAL_SECONDS);
++                self.refresh_metrics();
                  self.state.cache_mask = 0;
 +                if let Some(icons) = self.tab_process_icons
 +                    && let Some(processes) = read_tab_processes(
@@ -52,8 +66,55 @@ index 0713b05..a27f514 100644
 +                    self.state.cache_mask = UpdateEventMask::Tab as u8;
 +                }
 
+@@ -392,2 +428,46 @@ impl State {
+
++impl State {
++    fn refresh_metrics(&mut self) {
++        const KEY: &str = "pipe_erhumetrics";
++        if !self
++            .userspace_configuration
++            .contains_key("pipe_erhumetrics_format")
++        {
++            return;
++        }
++        match read_metrics_summary() {
++            Some(summary) => {
++                self.state.pipe_results.insert(KEY.to_owned(), summary);
++            }
++            None => {
++                self.state.pipe_results.remove(KEY);
++                if self
++                    .metrics_worker_requested
++                    .is_none_or(|last| last.elapsed().as_secs() >= 5)
++                    && let Ok(executable) = std::env::var("ERHU_EXECUTABLE")
++                {
++                    self.metrics_worker_requested = Some(Instant::now());
++                    let owner = get_plugin_ids().zellij_pid.to_string();
++                    run_command(&[&executable, "__stats-worker", &owner], BTreeMap::new());
++                }
++            }
++        }
++    }
++}
++
++fn read_metrics_summary() -> Option<String> {
++    let file = std::fs::File::open("/tmp/metrics/snapshot").ok()?;
++    let mut lines = BufReader::new(file.take(256)).lines();
++    let sampled: u64 = lines.next()?.ok()?.parse().ok()?;
++    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
++    if now.checked_sub(sampled)? > 4 {
++        return None;
++    }
++    let summary = lines.next()?.ok()?;
++    summary
++        .chars()
++        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '·' | '%' | '/' | '.'))
++        .then_some(summary)
++}
++
+ fn register_widgets(configuration: &BTreeMap<String, String>) -> BTreeMap<String, Arc<dyn Widget>> {
 diff --git a/src/config.rs b/src/config.rs
-index 4b4dbc1..afec73a 100644
+index 4b4dbc1..e1eb175 100644
 --- a/src/config.rs
 +++ b/src/config.rs
 @@ -9,3 +9,3 @@ use crate::{
@@ -65,6 +126,84 @@ index 4b4dbc1..afec73a 100644
      pub tabs: Vec<TabInfo>,
 +    pub tab_processes: BTreeMap<usize, TabProcess>,
      pub sessions: Vec<SessionInfo>,
+@@ -81,2 +82,3 @@ pub struct ModuleConfig {
+     pub right_parts: Vec<FormattedPart>,
++    optional_right_parts: Vec<FormattedPart>,
+     pub format_space: FormattedPart,
+@@ -167,2 +169,3 @@ impl ModuleConfig {
+             right_parts: parts_from_config(Some(&right_parts_config.to_owned()), config),
++            optional_right_parts: parts_from_config(config.get("format_right_optional"), config),
+             format_space: FormattedPart::from_format_string(format_space_config, config),
+@@ -227,2 +230,9 @@ impl ModuleConfig {
+
++        let optional = self.optional_right(
++            &output_left,
++            &output_center,
++            &output_right,
++            &state,
++            &widget_map,
++        );
+         let (output_left, output_center, output_right) = match self.hide_on_overlength {
+@@ -232,2 +242,4 @@ impl ModuleConfig {
+
++        let extra_width = console::measure_text_width(&optional);
++        let output_right = optional + &output_right;
+         let mut offset = console::measure_text_width(&output_left);
+@@ -273,3 +285,9 @@ impl ModuleConfig {
+
+-        self.process_widget_click(click_pos, &self.right_parts, &widget_map, &state, offset);
++        self.process_widget_click(
++            click_pos,
++            &self.right_parts,
++            &widget_map,
++            &state,
++            offset + extra_width,
++        );
+     }
+@@ -373,2 +391,9 @@ impl ModuleConfig {
+
++        let optional = self.optional_right(
++            &output_left,
++            &output_center,
++            &output_right,
++            &state,
++            &widget_map,
++        );
+         let (output_left, output_center, output_right) = match self.hide_on_overlength {
+@@ -378,2 +403,3 @@ impl ModuleConfig {
+
++        let output_right = optional + &output_right;
+         if self.border.enabled {
+@@ -431,2 +457,29 @@ impl ModuleConfig {
+
++    fn optional_right(
++        &mut self,
++        left: &str,
++        center: &str,
++        right: &str,
++        state: &ZellijState,
++        widgets: &BTreeMap<String, Arc<dyn Widget>>,
++    ) -> String {
++        if !center.is_empty() {
++            return String::new();
++        }
++        let extra = self
++            .optional_right_parts
++            .iter_mut()
++            .map(|part| part.format_string_with_widgets(widgets, state))
++            .collect::<String>();
++        if console::measure_text_width(left)
++            + console::measure_text_width(right)
++            + console::measure_text_width(&extra)
++            <= state.cols
++        {
++            extra
++        } else {
++            String::new()
++        }
++    }
++
+     fn trim_output(
 diff --git a/src/widgets/session.rs b/src/widgets/session.rs
 index 9e27f6d..faf0253 100644
 --- a/src/widgets/session.rs
