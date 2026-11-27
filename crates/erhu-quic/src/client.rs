@@ -32,6 +32,7 @@ pub async fn connect(config: Connect) -> Result<i32> {
     let token = read_token(&config.remote.token_file)?;
     let (_endpoint, connection) = connect_endpoint(&config.remote).await?;
     let (mut send, mut recv) = connection.open_bi().await?;
+    stream::prioritize_interactive(&send)?;
     let mut terminal = LocalTerminal::open().context("open local terminal")?;
     let mut resize = signal(SignalKind::window_change())?;
     let mut terminate = signal(SignalKind::terminate())?;

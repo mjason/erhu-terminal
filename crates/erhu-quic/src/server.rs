@@ -147,6 +147,7 @@ async fn handle(
             return finish(&mut send).await;
         }
     };
+    stream::prioritize_interactive(&send)?;
     if !tokio::task::spawn_blocking(running)
         .await??
         .iter()
@@ -283,6 +284,7 @@ async fn send_output(
     let mut payload = [0; MAX_PAYLOAD];
     let mut filter = MarkerFilter::default();
     let mut active = None::<(Scope, oneshot::Receiver<()>)>;
+    let mut burst_bytes = 0;
     loop {
         let read = tokio::select! {
             Some(TakeoverReply { id, result }) = takeover_replies.recv() => {
@@ -319,6 +321,12 @@ async fn send_output(
                 }
                 for chunk in output.chunks(MAX_PAYLOAD) {
                     stream::send(send, Kind::Output, chunk).await?;
+                }
+                burst_bytes += len;
+                if burst_bytes >= 64 * 1024 {
+                    // Give the input relay and other connections a turn when PTY output stays ready.
+                    tokio::task::yield_now().await;
+                    burst_bytes = 0;
                 }
             }
         }

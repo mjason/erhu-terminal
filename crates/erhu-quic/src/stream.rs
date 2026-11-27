@@ -2,8 +2,24 @@ use anyhow::Result;
 use erhu_protocol::{HEADER_LEN, Kind, decode_header, header};
 use quinn::{RecvStream, SendStream};
 
+pub fn prioritize_interactive(stream: &SendStream) -> Result<()> {
+    // File and preview streams keep Quinn's default priority (0).
+    stream.set_priority(1)?;
+    Ok(())
+}
+
 pub async fn send(stream: &mut SendStream, kind: Kind, payload: &[u8]) -> Result<()> {
-    stream.write_all(&header(kind, payload.len())?).await?;
+    let header = header(kind, payload.len())?;
+    const SMALL_PAYLOAD: usize = 256;
+    if payload.len() <= SMALL_PAYLOAD {
+        let mut frame = [0; HEADER_LEN + SMALL_PAYLOAD];
+        let length = HEADER_LEN + payload.len();
+        frame[..HEADER_LEN].copy_from_slice(&header);
+        frame[HEADER_LEN..length].copy_from_slice(payload);
+        stream.write_all(&frame[..length]).await?;
+        return Ok(());
+    }
+    stream.write_all(&header).await?;
     stream.write_all(payload).await?;
     Ok(())
 }
