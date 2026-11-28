@@ -37,6 +37,7 @@ cargo fmt --all --check
 | `SPC s` / `SPC v` | 向下 / 向右分屏 |
 | `SPC p` / `SPC t` | 从列表切换窗格 / 标签页 |
 | `SPC n` | 创建标签页 |
+| `SPC /` | 搜索当前窗格的历史输出 |
 | `SPC m` | 打开资源监控 |
 | `SPC w m h/j/k/l` | 将焦点移到左 / 下 / 上 / 右侧 pane |
 | `SPC w r g` / `SPC w r s` | 放大 / 缩小当前 pane |
@@ -47,6 +48,8 @@ cargo fmt --all --check
 | `SPC e m` | 打开会话管理界面 |
 | `SPC e t` | 接管当前会话，分离其他附加客户端 |
 | `SPC e d` | 从会话分离 |
+
+用 `Ctrl-D`、`/` 搜索当前窗格的滚动缓冲区。输入关键词后按 `Enter`，用 `n`、`p` 跳到下一处或上一处，按 `/` 输入新关键词，按 `Esc` 回到实时输出。
 
 分离后可用同名重新连接，运行中的程序和窗格都保留。退出最后一个终端会结束该会话，服务运行时会自动重建 `main`。Erhu 默认关闭布局自动保存，同名新会话按默认布局启动。旧版本已有的快照仍可能在 `erhu list-sessions` 中显示为 `EXITED`，可以用 `erhu delete-session <会话名>` 清理对应的旧快照。
 

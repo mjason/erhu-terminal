@@ -439,6 +439,7 @@ impl SpaceMenu {
                 Entry::new('n', "New tab", Description::NewTab, NewTab),
                 Entry::new('w', "Pane tools", Description::Panes, Menu(Windows)),
                 Entry::new('e', "Session", Description::Session, Menu(Session)),
+                Entry::new('/', "Search scrollback", Description::Search, Search),
                 Entry::new('m', "Resource monitor", Description::Metrics, Metrics),
             ],
             Windows => vec![
@@ -768,6 +769,7 @@ enum Command {
     ExecuteSessionAction,
     Detach,
     Takeover,
+    Search,
     Metrics,
 }
 
@@ -808,6 +810,7 @@ impl Command {
             }
             Self::Detach => detach(),
             Self::Takeover => disconnect_other_clients(),
+            Self::Search => switch_to_input_mode(&InputMode::EnterSearch),
             Self::Metrics => {
                 if let Some(executable) = std::env::var_os("ERHU_EXECUTABLE") {
                     run_action(

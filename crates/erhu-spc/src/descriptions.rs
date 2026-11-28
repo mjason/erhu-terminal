@@ -30,6 +30,7 @@ pub enum Description {
     DeleteSession,
     ProtectedSession,
     Takeover,
+    Search,
     Metrics,
     Detach,
     FocusPane,
@@ -106,6 +107,10 @@ impl Description {
             Self::Takeover => (
                 "takeover",
                 "Disconnect all other clients from this session.",
+            ),
+            Self::Search => (
+                "search",
+                "Search this pane's output. Enter confirms, n/p jump, Esc exits.",
             ),
             Self::Metrics => (
                 "metrics",
@@ -192,6 +197,7 @@ mod tests {
             Description::DeleteSession,
             Description::ProtectedSession,
             Description::Takeover,
+            Description::Search,
             Description::Metrics,
             Description::Detach,
             Description::FocusPane,

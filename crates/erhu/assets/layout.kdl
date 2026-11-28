@@ -4,7 +4,11 @@ layout {
         pane size=1 borderless=true {
             plugin location="zellij:zjstatus" {
                 format_left   "#[bg=#1e1e2e] {tabs}"
-                format_right  "#[bg=#1e1e2e] #[fg=#89b4fa,bg=#363a4f,bold] Ctrl-D #[fg=#a6adc8,bg=#1e1e2e] SPC #[fg=#89b4fa,bg=#363a4f] {session} "
+                format_right  "#[bg=#1e1e2e]{mode}#[fg=#89b4fa,bg=#363a4f] {session} "
+                mode_locked "#[bg=#1e1e2e] #[fg=#89b4fa,bg=#363a4f,bold] Ctrl-D #[fg=#a6adc8,bg=#1e1e2e] SPC"
+                mode_default_to_mode "locked"
+                mode_enter_search "#[fg=#89b4fa,bg=#363a4f,bold] Find #[fg=#a6adc8,bg=#1e1e2e] Enter · Esc"
+                mode_search "#[fg=#89b4fa,bg=#363a4f,bold] Find #[fg=#a6adc8,bg=#1e1e2e] n/p · / · Esc"
                 format_right_optional "{pipe_erhumetrics}"
                 pipe_erhumetrics_format "#[fg=#a6adc8,bg=#1e1e2e] {output} "
                 format_space  "#[bg=#1e1e2e]"

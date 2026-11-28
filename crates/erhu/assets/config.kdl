@@ -39,7 +39,17 @@ load_plugins {
 }
 
 keybinds clear-defaults=true {
-    shared {
+    entersearch {
+        bind "Enter" { SwitchToMode "Search"; Search "Up"; }
+        bind "Esc" "Ctrl c" "Ctrl d" { ScrollToBottom; SwitchToMode "Locked"; }
+    }
+    search {
+        bind "n" { Search "Down"; }
+        bind "p" { Search "Up"; }
+        bind "/" { SearchInput 0; SwitchToMode "EnterSearch"; }
+        bind "Esc" "Ctrl c" "Ctrl d" { ScrollToBottom; SwitchToMode "Locked"; }
+    }
+    shared_except "entersearch" "search" {
         bind "Ctrl d" {
             MessagePlugin "erhu-spc" {
                 name "bind-spc"
