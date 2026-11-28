@@ -20,6 +20,7 @@ pub enum LocalCommand {
     },
     Stop,
     Status,
+    Inspect,
     Open {
         executable: PathBuf,
         path: Option<OsString>,
@@ -35,7 +36,19 @@ pub struct LocalReply {
     pub server_version: Option<String>,
     pub socket: Option<PathBuf>,
     pub controllers: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) threads: Vec<RecentThread>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) threads_error: Option<String>,
     pub(super) error: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct RecentThread {
+    pub id: String,
+    pub name: Option<String>,
+    pub cwd: String,
+    pub status: String,
 }
 
 pub(crate) struct ControlSocket {
@@ -82,7 +95,7 @@ impl Manager {
         line.push(b'\n');
         stream.get_mut().write_all(&line).await?;
         if let Some(native) = lease {
-            native.run(stream).await?;
+            native.run(stream, self).await?;
         }
         Ok(())
     }
@@ -90,6 +103,7 @@ impl Manager {
     async fn execute(&self, command: LocalCommand) -> Result<(LocalReply, Option<Native>)> {
         let (reply, lease) = match command {
             LocalCommand::Status => (self.status().await?, None),
+            LocalCommand::Inspect => (self.inspect().await?, None),
             LocalCommand::Stop => {
                 self.stop().await?;
                 (LocalReply::default(), None)
@@ -110,7 +124,7 @@ impl Manager {
                         "cwd must be an existing absolute directory on the host"
                     );
                 }
-                let connection = self.start(Some(launch(executable, path)?)).await?;
+                let connection = self.start_native(launch(executable, path)?).await?;
                 let (native, socket) = Native::bind(connection, thread)?;
                 (
                     LocalReply {

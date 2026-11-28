@@ -9,7 +9,10 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
 
 use super::{
-    Connection, Control, Manager, ThreadBusy, journal::Cursor, result_thread, rpc::MAX_MESSAGE,
+    Connection, Control, Manager, ThreadBusy,
+    journal::Cursor,
+    result_thread,
+    rpc::{MAX_MESSAGE, ResponseTooLarge},
     thread_id,
 };
 use crate::stream;
@@ -85,7 +88,13 @@ async fn handle(
                 let response = match result {
                     Ok(result) => json!({"id":id,"result":result}),
                     Err(error) => {
-                        let code = if error.is::<ThreadBusy>() { "thread_busy" } else { "request_failed" };
+                        let code = if error.is::<ThreadBusy>() {
+                            "thread_busy"
+                        } else if error.is::<ResponseTooLarge>() {
+                            "response_too_large"
+                        } else {
+                            "request_failed"
+                        };
                         json!({"id":id,"error":{"code":code,"message":format!("{error:#}")}})
                     }
                 };
@@ -103,6 +112,9 @@ async fn handle(
                     {
                         write(&mut send, &event).await?;
                         delivered = seq;
+                        if event["method"] == "erhu/resyncRequired" {
+                            break;
+                        }
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -209,6 +221,7 @@ fn attachment(
 ) -> Value {
     let (cursor, events, history_required) = app.rpc.replay(thread, after);
     *delivered = cursor.seq;
+    let history_required = history_required || result["historyTruncated"] == true;
     json!({
         "session":result,
         "pending":app.rpc.approvals(thread),
@@ -220,10 +233,16 @@ fn attachment(
 
 async fn write(send: &mut SendStream, value: &Value) -> Result<()> {
     let mut line = serde_json::to_vec(value)?;
-    ensure!(
-        line.len() <= MAX_MESSAGE,
-        "Codex message exceeds size limit"
-    );
+    if line.len() > MAX_MESSAGE {
+        ensure!(
+            value.get("method").is_none(),
+            "Codex event exceeds size limit"
+        );
+        line = serde_json::to_vec(&json!({"id":value["id"],"error":{
+            "code":"response_too_large",
+            "message":"Codex response exceeds the Erhu stream limit; request a smaller page"
+        }}))?;
+    }
     line.push(b'\n');
     timeout(Duration::from_secs(10), async {
         for chunk in line.chunks(MAX_PAYLOAD) {

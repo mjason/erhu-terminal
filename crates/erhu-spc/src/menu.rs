@@ -6,6 +6,7 @@ use zellij_tile::prelude::{
     *,
 };
 
+use crate::codex::{self, Lifecycle};
 use crate::descriptions::{Description, Descriptions};
 use crate::input_method::InputMethod;
 use crate::sizes::{WIDTH, height};
@@ -25,6 +26,7 @@ struct SpaceMenu {
     managed_sessions: Vec<Session>,
     pending_session: Option<Session>,
     session_status: Option<String>,
+    codex_overview: codex::Overview,
     session_refresh_pending: bool,
     from_spc: bool,
     standalone: bool,
@@ -89,6 +91,18 @@ impl ZellijPlugin for SpaceMenu {
             Event::Key(key) if key.has_no_modifiers() => self.key(key.bare_key),
             Event::Mouse(mouse) => self.mouse(mouse),
             Event::Timer(_) => self.refresh_session_page(),
+            Event::RunCommandResult(code, _, stderr, context)
+                if context.contains_key(codex::ACTION_CONTEXT) =>
+            {
+                self.codex_overview.action_completed(code, &stderr);
+                self.refresh_codex_page()
+            }
+            Event::RunCommandResult(code, stdout, stderr, context)
+                if context.contains_key(codex::CONTEXT) =>
+            {
+                self.codex_overview.update(code, &stdout, &stderr);
+                self.refresh_codex_page()
+            }
             Event::RunCommandResult(code, _, _, context) => {
                 self.input_method.register(code, &context)
             }
@@ -118,6 +132,37 @@ impl ZellijPlugin for SpaceMenu {
             })
             .collect();
         let output = match self.page {
+            Page::Codex => {
+                let detail = self.codex_overview.action_error().or_else(|| {
+                    match entries.get(selected)?.command {
+                        Command::SelectCodex(index) => self
+                            .codex_overview
+                            .rows()
+                            .get(index)
+                            .map(|row| row.detail.as_str()),
+                        _ => None,
+                    }
+                });
+                tui::render_with_help(
+                    layout,
+                    self.page.title(),
+                    &items,
+                    selected,
+                    (
+                        "↑↓ Move   Enter Select   r Refresh   ← Back",
+                        "↑↓  Enter  r  ←",
+                    ),
+                    detail,
+                )
+            }
+            Page::ConfirmCodexStop => tui::render_with_help(
+                layout,
+                self.page.title(),
+                &items,
+                selected,
+                ("y Confirm   n / Esc Cancel", "y  n  Esc"),
+                Some(self.descriptions.get(Description::StopCodex)),
+            ),
             Page::ManageSessions => tui::render_with_help(
                 layout,
                 self.page.title(),
@@ -154,6 +199,15 @@ impl ZellijPlugin for SpaceMenu {
 }
 
 impl SpaceMenu {
+    fn refresh_codex_page(&mut self) -> bool {
+        if self.page != Page::Codex {
+            return false;
+        }
+        self.rendered = None;
+        self.resize_popup();
+        true
+    }
+
     fn resize_popup(&mut self) {
         let count = self.entries().len();
         self.selected = self.selected.min(count.saturating_sub(1));
@@ -189,6 +243,17 @@ impl SpaceMenu {
 
     fn key(&mut self, key: BareKey) -> bool {
         match (self.page, key) {
+            (Page::Codex, BareKey::Char('r')) => {
+                self.codex_overview.reload();
+                return self.refresh_codex_page();
+            }
+            (
+                Page::ConfirmCodexStop,
+                BareKey::Esc | BareKey::Backspace | BareKey::Left | BareKey::Char(' '),
+            ) => {
+                self.open(Page::Codex);
+                return true;
+            }
             (Page::ManageSessions, BareKey::Char('x') | BareKey::Delete) => {
                 if let Some(session) = self.managed_sessions.get(self.selected).cloned() {
                     if session.name == MAIN_SESSION {
@@ -257,6 +322,16 @@ impl SpaceMenu {
                 self.open(page);
                 true
             }
+            Command::CodexLifecycle(action) => {
+                self.page = Page::Codex;
+                self.selected = 0;
+                self.codex_overview.perform(action);
+                self.refresh_codex_page()
+            }
+            Command::SelectCodex(index) => {
+                self.selected = index;
+                true
+            }
             Command::FocusSession(index) => {
                 self.input_method.close();
                 if let Some((name, false)) = self.sessions.get(index) {
@@ -320,6 +395,9 @@ impl SpaceMenu {
         }
         if page == Page::ManageSessions {
             self.refresh_sessions();
+        }
+        if page == Page::Codex {
+            self.codex_overview.reload();
         }
         self.page = page;
         self.selected = 0;
@@ -440,7 +518,48 @@ impl SpaceMenu {
                 Entry::new('w', "Pane tools", Description::Panes, Menu(Windows)),
                 Entry::new('e', "Session", Description::Session, Menu(Session)),
                 Entry::new('/', "Search scrollback", Description::Search, Search),
+                Entry::new('c', "Codex", Description::Codex, Menu(Codex)),
                 Entry::new('m', "Resource monitor", Description::Metrics, Metrics),
+            ],
+            Codex => {
+                let mut entries: Vec<_> = self
+                    .codex_overview
+                    .rows()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| Entry {
+                        key: None,
+                        label: row.title.clone(),
+                        description: Description::Codex,
+                        current: false,
+                        command: SelectCodex(index),
+                    })
+                    .collect();
+                if let Some(action) = self.codex_overview.action() {
+                    let (description, command) = match action {
+                        Lifecycle::Start => (Description::StartCodex, CodexLifecycle(action)),
+                        Lifecycle::Stop => (Description::StopCodex, Menu(ConfirmCodexStop)),
+                    };
+                    entries.insert(
+                        1,
+                        Entry::new(action.key(), action.title(), description, command),
+                    );
+                }
+                entries
+            }
+            ConfirmCodexStop => vec![
+                Entry::new(
+                    'n',
+                    "Keep App Server running",
+                    Description::Codex,
+                    Menu(Codex),
+                ),
+                Entry::new(
+                    'y',
+                    "Stop App Server",
+                    Description::StopCodex,
+                    CodexLifecycle(Lifecycle::Stop),
+                ),
             ],
             Windows => vec![
                 Entry::new('m', "Move focus", Description::MoveFocus, Menu(PaneFocus)),
@@ -612,6 +731,8 @@ enum Page {
     #[default]
     Root,
     Windows,
+    Codex,
+    ConfirmCodexStop,
     Session,
     SessionsList,
     ManageSessions,
@@ -627,6 +748,8 @@ impl Page {
         match self {
             Self::Root => "Commands",
             Self::Windows => "Pane tools",
+            Self::Codex => "Codex",
+            Self::ConfirmCodexStop => "Confirm App Server stop",
             Self::Session => "Session",
             Self::SessionsList => "Switch session",
             Self::ManageSessions => "Manage sessions",
@@ -641,9 +764,12 @@ impl Page {
     fn parent(self) -> Option<Self> {
         match self {
             Self::Root => None,
-            Self::Windows | Self::Session | Self::TabsList | Self::PanesList => Some(Self::Root),
+            Self::Windows | Self::Session | Self::TabsList | Self::PanesList | Self::Codex => {
+                Some(Self::Root)
+            }
             Self::SessionsList | Self::ManageSessions => Some(Self::Session),
             Self::ConfirmSessionAction => Some(Self::ManageSessions),
+            Self::ConfirmCodexStop => Some(Self::Codex),
             Self::PaneFocus | Self::PaneResize => Some(Self::Windows),
         }
     }
@@ -753,6 +879,8 @@ impl Entry {
 #[derive(Clone, Copy)]
 enum Command {
     Menu(Page),
+    SelectCodex(usize),
+    CodexLifecycle(Lifecycle),
     Split(Direction),
     FocusPane(PaneId),
     MoveFocus(Direction),
@@ -777,6 +905,8 @@ impl Command {
     fn run(self, tabs: &[TabInfo]) {
         match self {
             Self::Menu(_)
+            | Self::SelectCodex(_)
+            | Self::CodexLifecycle(_)
             | Self::FocusSession(_)
             | Self::OpenManagedSession(_)
             | Self::CancelSessionAction

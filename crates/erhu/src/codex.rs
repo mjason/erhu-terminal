@@ -120,6 +120,15 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> Result<i32> {
     Ok(0)
 }
 
+pub fn inspect() -> Result<i32> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (reply, _) = runtime.block_on(local_request(&LocalCommand::Inspect))?;
+    serde_json::to_writer(std::io::stdout().lock(), &reply)?;
+    Ok(0)
+}
+
 fn find_codex(path: Option<&OsStr>) -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 

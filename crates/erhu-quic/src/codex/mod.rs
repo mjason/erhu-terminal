@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
 use crate::files::runtime;
+use local::RecentThread;
 use rpc::Rpc;
 
 pub(crate) use local::ControlSocket;
@@ -125,16 +126,28 @@ impl Connection {
 
 impl Manager {
     async fn start(&self, launch: Option<Launch>) -> Result<Connection> {
+        self.ensure_started(launch, true).await
+    }
+
+    async fn start_native(&self, launch: Launch) -> Result<Connection> {
+        self.ensure_started(Some(launch), false).await
+    }
+
+    async fn ensure_started(
+        &self,
+        launch: Option<Launch>,
+        require_observer: bool,
+    ) -> Result<Connection> {
         let mut state = self.0.lock().await;
         if let Some(running) = &mut state.running
             && running.child.try_wait()?.is_none()
-            && !running.connection.rpc.closed()
         {
+            if require_observer {
+                Self::refresh_observer(running).await?;
+            }
             return Ok(running.connection.clone());
         }
-        if let Some(mut previous) = state.running.take() {
-            let _ = previous.child.kill().await;
-        }
+        state.running = None;
         let launch = launch
             .or_else(|| state.launch.clone())
             .unwrap_or_else(|| Launch {
@@ -196,6 +209,32 @@ impl Manager {
         Ok(connection)
     }
 
+    async fn observer_for(&self, connection: &Connection) -> Result<Connection> {
+        let mut state = self.0.lock().await;
+        let running = state.running.as_mut().context("Codex App Server stopped")?;
+        ensure!(
+            Arc::ptr_eq(&running.connection.controllers, &connection.controllers)
+                && running.child.try_wait()?.is_none(),
+            "Codex App Server stopped or restarted"
+        );
+        Self::refresh_observer(running).await?;
+        Ok(running.connection.clone())
+    }
+
+    async fn refresh_observer(running: &mut Running) -> Result<()> {
+        if running.connection.rpc.closed() {
+            // The shared observer is only a client of the existing daemon.
+            // A broken observer must never restart other users' native TUIs.
+            let socket = app_socket()?;
+            running.connection.rpc = timeout(Duration::from_secs(12), async {
+                Rpc::connect(UnixStream::connect(socket).await?).await
+            })
+            .await
+            .context("reconnect to the running Codex App Server")??;
+        }
+        Ok(())
+    }
+
     async fn stop(&self) -> Result<()> {
         let mut state = self.0.lock().await;
         if let Some(mut running) = state.running.take() {
@@ -209,21 +248,76 @@ impl Manager {
     }
 
     async fn status(&self) -> Result<LocalReply> {
+        Ok(self
+            .active()
+            .await?
+            .map_or_else(LocalReply::default, |(reply, _)| reply))
+    }
+
+    async fn inspect(&self) -> Result<LocalReply> {
+        let Some((mut reply, connection)) = self.active().await? else {
+            return Ok(LocalReply::default());
+        };
+        let result = timeout(Duration::from_secs(3), async {
+            self.observer_for(&connection)
+                .await?
+                .rpc
+                .call("thread/list", json!({"limit":20}))
+                .await
+        })
+        .await
+        .context("Codex thread list timed out")
+        .and_then(|result| result);
+        match result {
+            Ok(data) => {
+                if let Some(threads) = data["data"].as_array() {
+                    reply.threads = threads
+                        .iter()
+                        .take(20)
+                        .filter_map(|thread| {
+                            Some(RecentThread {
+                                id: thread["id"].as_str()?.to_owned(),
+                                name: thread["name"]
+                                    .as_str()
+                                    .map(|name| name.chars().take(100).collect()),
+                                cwd: thread["cwd"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(512)
+                                    .collect(),
+                                status: thread["status"]["type"]
+                                    .as_str()
+                                    .unwrap_or("unknown")
+                                    .to_owned(),
+                            })
+                        })
+                        .collect();
+                } else {
+                    reply.threads_error = Some("Codex returned no thread list".into());
+                }
+            }
+            Err(error) => reply.threads_error = Some(error.to_string().chars().take(256).collect()),
+        }
+        Ok(reply)
+    }
+
+    async fn active(&self) -> Result<Option<(LocalReply, Connection)>> {
         let mut state = self.0.lock().await;
         if let Some(running) = &mut state.running
             && running.child.try_wait()?.is_none()
-            && !running.connection.rpc.closed()
         {
-            return Ok(LocalReply {
+            let reply = LocalReply {
                 running: true,
                 pid: running.child.id(),
                 server_version: running.connection.rpc.server_version.clone(),
                 socket: Some(app_socket()?),
                 controllers: running.connection.controllers.lock().unwrap().len(),
                 ..Default::default()
-            });
+            };
+            return Ok(Some((reply, running.connection.clone())));
         }
-        Ok(LocalReply::default())
+        Ok(None)
     }
 }
 

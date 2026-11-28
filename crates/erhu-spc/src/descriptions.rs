@@ -31,6 +31,9 @@ pub enum Description {
     ProtectedSession,
     Takeover,
     Search,
+    Codex,
+    StartCodex,
+    StopCodex,
     Metrics,
     Detach,
     FocusPane,
@@ -111,6 +114,15 @@ impl Description {
             Self::Search => (
                 "search",
                 "Search this pane's output. Enter confirms, n/p jump, Esc exits.",
+            ),
+            Self::Codex => (
+                "codex",
+                "View App Server status and recent Codex conversations.",
+            ),
+            Self::StartCodex => ("codex-start", "Start the shared Codex App Server."),
+            Self::StopCodex => (
+                "codex-stop",
+                "Stop the shared App Server and interrupt all running Codex turns.",
             ),
             Self::Metrics => (
                 "metrics",
@@ -198,6 +210,9 @@ mod tests {
             Description::ProtectedSession,
             Description::Takeover,
             Description::Search,
+            Description::Codex,
+            Description::StartCodex,
+            Description::StopCodex,
             Description::Metrics,
             Description::Detach,
             Description::FocusPane,

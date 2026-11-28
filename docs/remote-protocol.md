@@ -99,6 +99,8 @@ TakeoverResult  0e 00 00 00 07  00 00 00 2a 00 00 01
 
 ## Codex
 
+主机上的原生 Codex TUI 通过 Unix socket 连接 App Server，Erhu 保留 Codex 原生消息。以下分帧、大小限制和历史分页规则适用于客户端的 Erhu QUIC 连接。
+
 Codex 使用独立的 `erhu/2` 连接。TLS 验证使用相同的主机名或 IP、CA 和 UDP 端口。客户端在一条双向流发送 `CodexOpen`（15），payload 是原始 32 字节令牌。服务端认证后按需启动主机的 Codex App Server，返回空 payload 的 `Ready`（2），启动或认证失败返回 UTF-8 `Error`（8）并关闭流。Swift 首次等待建议至少 15 秒。
 
 双方发送 `CodexData`（16）。载荷是同一方向的 UTF-8 字节流，每个 JSON 对象以 LF 结束。一个对象可以跨多帧，一帧也可以包含多个对象。单帧最多 16 KiB，单个 JSON 对象最多 8 MiB。先按字节分行，再解码 UTF-8 和 JSON。客户端发送带非负整数 `id` 的请求，同一连接上的未完成请求使用不同 ID。服务端用同 ID 返回 `result` 或 `error`（含 `code` 和 `message`），期间会穿插 Codex 通知和从服务器发起的请求。
@@ -113,7 +115,7 @@ Codex 使用独立的 `erhu/2` 连接。TLS 验证使用相同的主机名或 IP
 | `turn/interrupt` | 传入活动回合的 `turnId`。 |
 | `erhu/reply` | 传入 Codex 服务器请求的 `requestId` 和原生响应对象 `result`。 |
 
-`erhu/create` 和 `erhu/attach` 的结果包含 `session`（原生 Codex 的 start/resume 结果）、`pending`（当前会话尚未解决的服务器请求）、`events`、`cursor` 和 `historyRequired`。用 `session.thread.id` 保存 ID。服务端为其他请求填入当前控制的 `threadId`。回合使用主机和对话已有的工作目录与审批策略。
+`erhu/create` 和 `erhu/attach` 的结果包含 `session`（原生 Codex 的 start/resume 结果）、`pending`（当前会话尚未解决的服务器请求）、`events`、`cursor` 和 `historyRequired`。用 `session.thread.id` 保存 ID。过大的历史回复以 `session.historyTruncated: true` 返回线程元数据，客户端可再分页读取。超限的历史页返回 `response_too_large`，客户端可缩小页大小。服务端为其他请求填入当前控制的 `threadId`。回合使用主机和对话已有的工作目录与审批策略。
 
 `cursor` 是 `{"epoch":"进程代号","seq":123}`。同一 epoch 的事件按 `seq` 递增，由于过滤了其他对话，可以有跳号。应用重放的 `events` 后记录返回的游标，随后按收到的实时事件更新它。重连时在 `erhu/attach` 的 `params.after` 传最后应用的游标。首次附加、游标过期或 App Server 重启时，`historyRequired` 为 `true`，使用 `session.thread.turns` 或主机 Codex 支持的历史读取请求补全视图，并处理事件中的进行中回合。按 Codex 的回合和条目 ID 合并历史和实时内容，按服务器请求 ID 合并 `pending` 和实时审批。Erhu 最多保留 256 条事件或 1 MiB 原始数据，进程之间无需沿用旧 epoch。
 

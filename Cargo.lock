@@ -869,6 +869,7 @@ dependencies = [
  "clap",
  "erhu-metrics",
  "erhu-quic",
+ "serde_json",
  "tokio",
  "zellij",
  "zellij-utils",
@@ -920,6 +921,8 @@ version = "0.1.1"
 dependencies = [
  "erhu-protocol",
  "getrandom 0.4.3",
+ "serde",
+ "serde_json",
  "unicode-segmentation",
  "unicode-width 0.2.3",
  "zellij-tile",

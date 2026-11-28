@@ -68,6 +68,7 @@ impl Journal {
                 && cursor.seq <= self.cursor.seq
         });
         let after_seq = usable.map_or(self.discarded_through, |cursor| cursor.seq);
+        let mut history_required = usable.is_none();
         let events = self
             .events
             .iter()
@@ -75,9 +76,16 @@ impl Journal {
                 event["seq"].as_u64().is_some_and(|seq| seq > after_seq)
                     && thread_id(event) == Some(thread)
             })
-            .map(|(event, _)| event.as_ref().clone())
+            .filter_map(|(event, _)| {
+                if event["method"] == "erhu/resyncRequired" {
+                    history_required = true;
+                    None
+                } else {
+                    Some(event.as_ref().clone())
+                }
+            })
             .collect();
-        (self.cursor.clone(), events, usable.is_none())
+        (self.cursor.clone(), events, history_required)
     }
 }
 

@@ -124,6 +124,7 @@ fn main() -> ExitCode {
     };
     let result = match first.as_deref().and_then(OsStr::to_str) {
         Some("codex") => codex::run(args),
+        Some("__codex-inspect") => codex::inspect(),
         Some("service" | "connect" | "remote-ls") => {
             let (command, args) = cli()
                 .get_matches()
