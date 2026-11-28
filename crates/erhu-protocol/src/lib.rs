@@ -28,6 +28,8 @@ pub enum Kind {
     InputMethod = 12,
     Takeover = 13,
     TakeoverResult = 14,
+    CodexOpen = 15,
+    CodexData = 16,
 }
 
 impl TryFrom<u8> for Kind {
@@ -49,6 +51,8 @@ impl TryFrom<u8> for Kind {
             12 => Ok(Self::InputMethod),
             13 => Ok(Self::Takeover),
             14 => Ok(Self::TakeoverResult),
+            15 => Ok(Self::CodexOpen),
+            16 => Ok(Self::CodexData),
             _ => Err(invalid("unknown frame type")),
         }
     }

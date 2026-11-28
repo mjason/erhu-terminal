@@ -59,6 +59,16 @@ cargo fmt --all --check
 
 运行中的会话在同一用户的临时目录共用每秒更新的快照。Linux 通过 `/proc` 采集 CPU 和内存，有 NVIDIA 驱动时动态加载 NVML。没有独立显存指标的 NVIDIA GB10 显示共享系统内存。macOS 使用 Mach 接口提供每核 CPU 和内存，Apple Silicon 标记为统一内存。macOS 目前没有 GPU 利用率采集。通过 SSH 或 QUIC 打开远端会话时，监控显示远端机器的指标。
 
+## Erhu Codex
+
+运行 `erhu service` 后，在项目目录执行 `erhu-codex`，打开原生 Codex TUI。工作目录取自调用命令的地方，也可以用 `erhu-codex -C /path/to/project` 显式指定。安装器提供 `erhu-codex` 命令，Erhu 窗格里也会注入同名命令。从源码试用可以运行 `target/debug/erhu codex`。
+
+- `erhu-codex resume THREAD_ID` 恢复已有的 Codex 对话。
+- `erhu-codex server start` 启动共享的 App Server，`server status` 查看状态，`server stop` 停止它。第一次打开对话也会自动启动。
+- Codex 的安装、登录与更新沿用原生 Codex CLI。已验证 Codex CLI 0.172.0。Erhu 使用主机上的 Codex，服务账号可通过环境变量 `ERHU_CODEX_BIN` 指定可执行文件。如果 Codex 依赖 NVM 的 Node.js，远端首次启动前应把相应的 bin 目录加入服务的 PATH，或者先在本机运行 `erhu-codex server start`。
+
+退出本机 TUI 会交出对话控制权。远端客户端可以用同一个 thread ID 连接。若要交接正在跑的回合，关闭本机终端即可。Codex 自带的中断操作会结束当前回合。停止整个 App Server 或重启 `erhu service` 会中断在跑的回合，仍可恢复已保存的对话。Swift 对接见 [Codex QUIC 协议](docs/remote-protocol.md#codex)。
+
 ## 会话管理
 
 `erhu ls` 列出执行命令的机器上的运行会话和已退出的会话。脚本可以用 `erhu ls --no-formatting` 获得无颜色的列表。在 Erhu 会话内外均可运行 `erhu sessions` 打开管理界面，会话内也可按 `Ctrl-D`、`e`、`m`。

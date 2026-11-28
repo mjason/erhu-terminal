@@ -899,6 +899,7 @@ dependencies = [
  "base64",
  "erhu-protocol",
  "erhu-tty",
+ "futures-util",
  "getrandom 0.4.3",
  "httparse",
  "nix 0.32.0",
@@ -910,6 +911,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

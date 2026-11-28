@@ -29,6 +29,13 @@ fi
 
 mkdir -p -- "$bin_dir"
 destination=$bin_dir/erhu
+codex_alias=$bin_dir/erhu-codex
+if [ -e "$codex_alias" ] || [ -L "$codex_alias" ]; then
+    if [ "$(readlink -- "$codex_alias" || true)" != erhu ]; then
+        printf 'Existing command conflicts with %s\n' "$codex_alias" >&2
+        exit 1
+    fi
+fi
 stage=$(mktemp -d "$bin_dir/.erhu-install.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -44,5 +51,7 @@ if [ -e "$destination" ]; then
     install -m 0755 -- "$destination" "$stage/previous"
     mv -fT -- "$stage/previous" "$destination.previous"
 fi
+ln -s erhu "$stage/erhu-codex"
 mv -fT -- "$stage/erhu" "$destination"
+mv -fT -- "$stage/erhu-codex" "$codex_alias"
 printf 'Installed %s to %s\n' "$version" "$destination"
