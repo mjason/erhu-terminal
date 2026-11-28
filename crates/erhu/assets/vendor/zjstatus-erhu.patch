@@ -246,7 +246,7 @@ index 9e27f6d..faf0253 100644
 +            .unwrap_or_default()
      }
 diff --git a/src/widgets/tabs.rs b/src/widgets/tabs.rs
-index b62f581..8fbef5a 100644
+index b62f581..dcc9374 100644
 --- a/src/widgets/tabs.rs
 +++ b/src/widgets/tabs.rs
 @@ -3,4 +3,4 @@ use std::{cmp, collections::BTreeMap};
@@ -299,7 +299,7 @@ index b62f581..8fbef5a 100644
 +            }
 +
              if content.contains("{name}") {
-@@ -420,2 +444,89 @@ impl TabsWidget {
+@@ -420,2 +444,102 @@ impl TabsWidget {
 
 +#[derive(Clone, Copy)]
 +pub enum TabProcessIcons {
@@ -314,12 +314,22 @@ index b62f581..8fbef5a 100644
 +}
 +
 +impl TabProcess {
-+    fn from_command(command: Option<&str>, icons: TabProcessIcons) -> Self {
-+        let name = command
-+            .and_then(|command| command.rsplit(['/', '\\']).next())
-+            .map(|name| name.trim_start_matches('-'))
-+            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control));
++    fn from_command(argv: &[String], icons: TabProcessIcons) -> Self {
++        let name = argv.first().and_then(|command| process_basename(command));
++        // The PTY reports the process-group leader. For wrapped Codex that can
++        // be the Erhu launcher or the Node shim while Codex renders the pane.
++        let codex_launcher = match name {
++            Some("erhu-codex") => true,
++            Some("erhu") => argv.get(1).is_some_and(|arg| arg == "codex"),
++            Some("node" | "nodejs") => argv.get(1).is_some_and(|script| {
++                process_basename(script) == Some("codex")
++                    || script.ends_with("/@openai/codex/bin/codex.js")
++                    || script.ends_with("\\@openai\\codex\\bin\\codex.js")
++            }),
++            _ => false,
++        };
 +        let nerd_icon = match name {
++            _ if codex_launcher => "󰚩 ",
 +            Some("nvim" | "vim" | "vi" | "hx" | "helix") => " ",
 +            Some("codex" | "claude" | "opencode") => "󰚩 ",
 +            Some("node" | "nodejs" | "deno" | "bun") => " ",
@@ -342,6 +352,14 @@ index b62f581..8fbef5a 100644
 +                .map(|name| console::truncate_str(name, 24, "…").into_owned()),
 +        }
 +    }
++}
++
++fn process_basename(command: &str) -> Option<&str> {
++    command
++        .rsplit(['/', '\\'])
++        .next()
++        .map(|name| name.trim_start_matches('-'))
++        .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
 +}
 +
 +pub fn read_tab_processes(
@@ -375,13 +393,8 @@ index b62f581..8fbef5a 100644
 +                let pane = terminals.max_by_key(|pane| (pane.is_focused, pane.is_floating));
 +                let command =
 +                    pane.and_then(|pane| get_pane_running_command(PaneId::Terminal(pane.id)).ok());
-+                let process = TabProcess::from_command(
-+                    command
-+                        .as_ref()
-+                        .and_then(|argv| argv.first())
-+                        .map(String::as_str),
-+                    icons,
-+                );
++                let process =
++                    TabProcess::from_command(command.as_deref().unwrap_or_default(), icons);
 +                (tab.position, process)
 +            })
 +            .collect(),
