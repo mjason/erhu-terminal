@@ -204,16 +204,34 @@ index 4b4dbc1..e1eb175 100644
 +    }
 +
      fn trim_output(
+@@ -464,6 +517,8 @@ impl ModuleConfig {
+                 (Part::Right, Part::Left) => a_count + b_count > cols,
+-                (Part::Left, Part::Center) => a_count > center_pos - (b_count / 2),
+-                (Part::Center, Part::Left) => b_count > center_pos - (a_count / 2),
+-                (Part::Right, Part::Center) => a_count > center_pos - (b_count / 2),
+-                (Part::Center, Part::Right) => b_count > center_pos - (a_count / 2),
++                (Part::Left | Part::Right, Part::Center) => {
++                    a_count > center_pos.saturating_sub(b_count / 2)
++                }
++                (Part::Center, Part::Left | Part::Right) => {
++                    b_count > center_pos.saturating_sub(a_count / 2)
++                }
+                 _ => false,
 diff --git a/src/widgets/session.rs b/src/widgets/session.rs
-index 9e27f6d..faf0253 100644
+index 9e27f6d..c0fb7b9 100644
 --- a/src/widgets/session.rs
 +++ b/src/widgets/session.rs
-@@ -4,7 +4,19 @@ use crate::{config::ZellijState, widgets::widget::Widget};
+@@ -1,11 +1,28 @@
+ use std::collections::BTreeMap;
+
+-use crate::{config::ZellijState, widgets::widget::Widget};
++use crate::{config::ZellijState, render::FormattedPart, widgets::widget::Widget};
 
 -pub struct SessionWidget {}
 +pub struct SessionWidget {
 +    min_cols: usize,
 +    max_width: usize,
++    format: Vec<FormattedPart>,
 +}
 
  impl SessionWidget {
@@ -229,53 +247,132 @@ index 9e27f6d..faf0253 100644
 +                .get("session_max_width")
 +                .and_then(|value| value.parse().ok())
 +                .unwrap_or(usize::MAX),
++            format: config
++                .get("session_format")
++                .map(|value| FormattedPart::multiple_from_format_string(value, config))
++                .unwrap_or_default(),
 +        }
      }
-@@ -14,6 +26,9 @@ impl Widget for SessionWidget {
+ }
+@@ -13,8 +30,20 @@ impl SessionWidget {
+ impl Widget for SessionWidget {
      fn process(&self, _name: &str, state: &ZellijState) -> String {
 -        match &state.mode.session_name {
 -            Some(name) => name.to_owned(),
 -            None => "".to_owned(),
--        }
-+        state
++        let Some(name) = state
 +            .mode
 +            .session_name
 +            .as_ref()
-+            .filter(|_| state.cols >= self.min_cols)
-+            .map(|name| console::truncate_str(name, self.max_width, "…").into_owned())
-+            .unwrap_or_default()
++            .filter(|name| !name.is_empty() && state.cols >= self.min_cols)
++        else {
++            return String::new();
++        };
++        let name = console::truncate_str(name, self.max_width, "…");
++        if self.format.is_empty() {
++            return name.into_owned();
+         }
++        self.format
++            .iter()
++            .map(|part| part.format_string(&part.content.replace("{name}", &name)))
++            .collect()
      }
+
 diff --git a/src/widgets/tabs.rs b/src/widgets/tabs.rs
-index b62f581..dcc9374 100644
+index b62f581..2d336ec 100644
 --- a/src/widgets/tabs.rs
 +++ b/src/widgets/tabs.rs
-@@ -3,4 +3,4 @@ use std::{cmp, collections::BTreeMap};
+@@ -2,6 +2,6 @@ use std::{cmp, collections::BTreeMap};
+
  use zellij_tile::{
 -    prelude::{InputMode, ModeInfo, PaneInfo, PaneManifest, TabInfo},
 -    shim::switch_tab_to,
 +    prelude::{InputMode, ModeInfo, PaneId, PaneInfo, PaneManifest, TabInfo},
 +    shim::{get_pane_running_command, switch_tab_to},
  };
-@@ -153,3 +153,3 @@ impl Widget for TabsWidget {
+
+@@ -27,4 +27,6 @@ pub struct TabsWidget {
+     flashing_bell_indicator: Option<String>,
+     tab_display_count: Option<usize>,
++    compact_below: usize,
++    compact_format: Vec<FormattedPart>,
+     tab_truncate_start_format: Vec<FormattedPart>,
+     tab_truncate_end_format: Vec<FormattedPart>,
+@@ -124,4 +126,12 @@ impl TabsWidget {
+             flashing_bell_indicator,
+             tab_display_count,
++            compact_below: config
++                .get("tab_compact_below")
++                .and_then(|value| value.parse().ok())
++                .unwrap_or(0),
++            compact_format: config
++                .get("tab_compact")
++                .map(|value| FormattedPart::multiple_from_format_string(value, config))
++                .unwrap_or_default(),
+             tab_truncate_start_format,
+             tab_truncate_end_format,
+@@ -133,4 +143,12 @@ impl TabsWidget {
+ impl Widget for TabsWidget {
+     fn process(&self, _name: &str, state: &ZellijState) -> String {
++        if self.is_compact(state) {
++            return state
++                .tabs
++                .iter()
++                .find(|tab| tab.active)
++                .map(|tab| self.render_tab(tab, state))
++                .unwrap_or_default();
++        }
+         let mut output = "".to_owned();
+         let mut counter = 0;
+@@ -152,5 +170,5 @@ impl Widget for TabsWidget {
+
          for tab in &tabs {
 -            let content = self.render_tab(tab, &state.panes, &state.mode);
 +            let content = self.render_tab(tab, state);
              counter += 1;
-@@ -214,3 +214,3 @@ impl Widget for TabsWidget {
+
+@@ -180,4 +198,7 @@ impl Widget for TabsWidget {
+
+     fn process_click(&self, _name: &str, state: &ZellijState, pos: usize) {
++        if self.is_compact(state) {
++            return;
++        }
+         let mut offset = 0;
+         let mut counter = 0;
+@@ -213,5 +234,5 @@ impl Widget for TabsWidget {
+             counter += 1;
 
 -            let mut rendered_content = self.render_tab(tab, &state.panes, &state.mode);
 +            let mut rendered_content = self.render_tab(tab, state);
 
-@@ -298,4 +298,7 @@ impl TabsWidget {
+             if counter < tabs.len()
+@@ -252,4 +273,8 @@ impl Widget for TabsWidget {
+
+ impl TabsWidget {
++    fn is_compact(&self, state: &ZellijState) -> bool {
++        state.cols < self.compact_below && !self.compact_format.is_empty()
++    }
++
+     fn select_format(&self, info: &TabInfo, mode: &ModeInfo) -> &Vec<FormattedPart> {
+         if info.active && mode.mode == InputMode::RenameTab {
+@@ -297,6 +322,13 @@ impl TabsWidget {
+     }
 
 -    fn render_tab(&self, tab: &TabInfo, panes: &PaneManifest, mode: &ModeInfo) -> String {
+-        let formatters = self.select_format(tab, mode);
 +    fn render_tab(&self, tab: &TabInfo, state: &ZellijState) -> String {
 +        let mode = &state.mode;
 +        let panes = &state.panes;
-         let formatters = self.select_format(tab, mode);
++        let formatters = if self.is_compact(state) {
++            &self.compact_format
++        } else {
++            self.select_format(tab, mode)
++        };
 +        let process = state.tab_processes.get(&tab.position);
          let mut output = "".to_owned();
-@@ -313,2 +316,23 @@ impl TabsWidget {
+
+@@ -312,4 +344,25 @@ impl TabsWidget {
+             };
 
 +            if content.contains("{process_icon}") {
 +                content =
@@ -299,7 +396,9 @@ index b62f581..dcc9374 100644
 +            }
 +
              if content.contains("{name}") {
-@@ -420,2 +444,102 @@ impl TabsWidget {
+                 content = content.replace("{name}", tab_name);
+@@ -419,4 +472,104 @@ impl TabsWidget {
+ }
 
 +#[derive(Clone, Copy)]
 +pub enum TabProcessIcons {
@@ -402,3 +501,4 @@ index b62f581..dcc9374 100644
 +}
 +
  pub fn get_tab_window(
+     tabs: &Vec<TabInfo>,
