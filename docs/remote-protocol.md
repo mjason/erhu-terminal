@@ -6,7 +6,7 @@
 
 使用 QUIC 可靠字节流，默认 UDP 端口为 `28473`，TLS ALPN 为区分大小写的 ASCII `erhu/2`。客户端按连接使用的 DNS 名或 IP 校验证书 SAN，并验证可信 CA。应用认证使用 32 字节令牌。CLI 的令牌文件为 64 个十六进制字符，去除首尾空白后解码为原始字节。
 
-完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach` 或 `AttachWithInputMethod` 连接终端，或用 `ListSessions` 查询会话。附加终端后，服务端可在同一连接上主动打开额外的双向流，每条处理一个文件操作或一次网页预览。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
+完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach` 或 `AttachWithInputMethod` 连接终端，用 `ListSessions` 查询会话，或用 `ClipboardUpload` 上传剪贴板截图。附加终端后，服务端可在同一连接上主动打开额外的双向流，每条处理一个文件操作或一次网页预览。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
 
 所有流使用相同帧头，其后紧跟 payload。
 
@@ -94,6 +94,14 @@ TakeoverResult  0e 00 00 00 07  00 00 00 2a 00 00 01
 `SessionList` payload 是 UTF-8 JSON，例如 `{"default":"main","sessions":["main","work"]}`。`sessions` 只列出当前运行且可用 `Attach` 命名连接的会话，按名称排序。查询结果是快照，会话可能在查询和连接之间发生变化。
 
 要进入列表中的会话，客户端新建 QUIC 连接并发送带相应名称的 `Attach`。命令行等价操作是 `erhu remote-ls HOST --ca ca.pem --token-file token`。
+
+## 剪贴板截图上传
+
+上传使用独立的 QUIC 连接。客户端发送 `ClipboardUpload`（ID 25，payload 为 32 字节令牌），等服务端返回空 `Accept`（ID 18）后才发送图片。认证失败返回 `Error`（ID 8）。旧服务端会关闭无法识别的请求。
+
+客户端复用 `Data`（ID 20）帧发送一张不超过 20 MiB 的 PNG，首个数据帧须包含 PNG 签名。客户端发送空 `Done`（ID 21）后结束发送方向。服务端写入私有临时文件，成功时返回 `Done`，payload 为 UTF-8 绝对路径，然后结束发送方向。操作错误使用 ID 22。服务端在 25 秒内完成上传，会保留成功的文件一小时，或直到服务正常退出。
+
+客户端可将收到的路径作为终端粘贴发给当前输入框。支持图片输入的 Codex CLI 会把路径识别成附件。提交由用户触发。
 
 ## 服务端发起的操作流
 

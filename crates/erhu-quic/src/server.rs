@@ -11,9 +11,10 @@ use erhu_protocol::{
 use erhu_tty::{TerminalIo, spawn_pty};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use subtle::ConstantTimeEq;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -22,6 +23,7 @@ use crate::{
     files::{
         broker::{Hub, Registration},
         runtime::Socket,
+        wire,
     },
     input_method::{MarkerFilter, Registry, Scope},
     read_token,
@@ -45,6 +47,7 @@ pub async fn serve(config: Service, executable: PathBuf, running: RunningSession
     let mut connections = JoinSet::new();
     let mut transfers = JoinSet::new();
     let socket = Socket::bind()?;
+    let clipboard = Arc::new(ClipboardUploads::new()?);
     let hub = Hub::default();
     let input_methods = Arc::new(Registry::default());
     sessions::ensure_main(&executable, running).await?;
@@ -84,9 +87,10 @@ pub async fn serve(config: Service, executable: PathBuf, running: RunningSession
                 let executable = executable.clone();
                 let hub = hub.clone();
                 let input_methods = input_methods.clone();
+                let clipboard = clipboard.clone();
                 connections.spawn(async move {
                     let connection = timeout(Duration::from_secs(10), incoming).await??;
-                    handle(connection, &token, &executable, hub, running, &input_methods).await
+                    handle(connection, &token, &executable, hub, running, &input_methods, &clipboard).await
                 });
             }
         }
@@ -105,6 +109,7 @@ async fn handle(
     hub: Hub,
     running: RunningSessions,
     input_methods: &Registry,
+    clipboard: &ClipboardUploads,
 ) -> Result<()> {
     let (mut send, mut recv) = timeout(Duration::from_secs(10), connection.accept_bi()).await??;
     let mut payload = [0; MAX_PAYLOAD];
@@ -134,6 +139,27 @@ async fn handle(
             }
         }
         return finish(&mut send).await;
+    }
+    if kind == Kind::ClipboardUpload {
+        if bool::from(token.ct_eq(bytes)) {
+            let result = timeout(
+                Duration::from_secs(25),
+                clipboard.receive(&mut send, &mut recv),
+            )
+            .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => wire::error(&mut send, &error).await,
+                Err(error) => wire::error(&mut send, &error.into()).await,
+            }
+        } else {
+            stream::send(&mut send, Kind::Error, b"clipboard upload rejected").await?;
+        }
+        finish(&mut send).await?;
+        // Keep the connection open after the final frame is acknowledged so
+        // the client can consume the response before the daemon closes QUIC.
+        let _ = timeout(Duration::from_secs(5), connection.closed()).await;
+        return Ok(());
     }
     let request = Attach::decode(bytes);
     let request = match (kind, request) {
@@ -238,6 +264,77 @@ async fn handle(
     };
     stream::send(&mut send, Kind::Exit, &status.to_be_bytes()).await?;
     finish(&mut send).await
+}
+
+const MAX_CLIPBOARD_BYTES: usize = 20 * 1024 * 1024;
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+struct ClipboardUploads {
+    directory: tempfile::TempDir,
+    slots: Arc<Semaphore>,
+}
+
+impl ClipboardUploads {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            directory: tempfile::Builder::new()
+                .prefix("clipboard-")
+                .tempdir_in(crate::files::runtime::directory()?)?,
+            slots: Arc::new(Semaphore::new(128)),
+        })
+    }
+
+    async fn receive(
+        &self,
+        send: &mut (impl tokio::io::AsyncWrite + Unpin),
+        recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    ) -> Result<()> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .context("too many clipboard uploads")?;
+        let (file, path) = tempfile::Builder::new()
+            .prefix("screenshot-")
+            .suffix(".png")
+            .tempfile_in(self.directory.path())?
+            .into_parts();
+        let mut file = tokio::fs::File::from_std(file);
+        wire::write(send, wire::ACCEPT, &[]).await?;
+        let mut buffer = [0; MAX_PAYLOAD];
+        let mut size = 0;
+        loop {
+            match wire::read(recv, &mut buffer).await? {
+                (wire::DATA, bytes) if !bytes.is_empty() => {
+                    if size == 0 {
+                        ensure!(
+                            bytes.starts_with(PNG_SIGNATURE),
+                            "expected a PNG screenshot"
+                        );
+                    }
+                    size += bytes.len();
+                    ensure!(
+                        size <= MAX_CLIPBOARD_BYTES,
+                        "clipboard screenshot exceeds 20 MiB"
+                    );
+                    file.write_all(bytes).await?;
+                }
+                (wire::DONE, []) if size > PNG_SIGNATURE.len() => break,
+                _ => bail!("unexpected clipboard upload frame"),
+            }
+        }
+        file.flush().await?;
+        drop(file);
+        let remote_path = path.to_str().context("clipboard path is not UTF-8")?;
+        wire::write(send, wire::DONE, remote_path.as_bytes()).await?;
+        tokio::spawn(async move {
+            // Codex loads the file on submit, which may be later than the paste.
+            tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+            drop(path);
+            drop(slot);
+        });
+        Ok(())
+    }
 }
 
 struct TakeoverReply {
@@ -374,4 +471,40 @@ async fn finish(send: &mut SendStream) -> Result<()> {
         "peer stopped reading before acknowledging the final frame"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn clipboard_upload_returns_a_readable_png_path() {
+        let clipboard = ClipboardUploads::new().unwrap();
+        let (client, server) = tokio::io::duplex(MAX_PAYLOAD);
+        let (mut client_recv, mut client_send) = tokio::io::split(client);
+        let (mut server_recv, mut server_send) = tokio::io::split(server);
+        let png = b"\x89PNG\r\n\x1a\nimage bytes";
+
+        let (result, path) = tokio::join!(
+            clipboard.receive(&mut server_send, &mut server_recv),
+            async {
+                wire::expect(&mut client_recv, wire::ACCEPT).await.unwrap();
+                wire::write(&mut client_send, wire::DATA, png)
+                    .await
+                    .unwrap();
+                wire::write(&mut client_send, wire::DONE, &[])
+                    .await
+                    .unwrap();
+                let mut payload = [0; MAX_PAYLOAD];
+                let (kind, bytes) = wire::read(&mut client_recv, &mut payload).await.unwrap();
+                assert_eq!(kind, wire::DONE);
+                PathBuf::from(std::str::from_utf8(bytes).unwrap())
+            }
+        );
+
+        result.unwrap();
+        assert!(path.is_absolute());
+        assert_eq!(path.extension().unwrap(), "png");
+        assert_eq!(std::fs::read(path).unwrap(), png);
+    }
 }
