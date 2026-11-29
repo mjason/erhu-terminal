@@ -1,5 +1,4 @@
 mod client;
-pub mod codex;
 pub mod files;
 pub mod input_method;
 mod server;

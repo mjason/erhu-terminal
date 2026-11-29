@@ -28,8 +28,6 @@ pub enum Kind {
     InputMethod = 12,
     Takeover = 13,
     TakeoverResult = 14,
-    CodexOpen = 15,
-    CodexData = 16,
 }
 
 impl TryFrom<u8> for Kind {
@@ -51,8 +49,6 @@ impl TryFrom<u8> for Kind {
             12 => Ok(Self::InputMethod),
             13 => Ok(Self::Takeover),
             14 => Ok(Self::TakeoverResult),
-            15 => Ok(Self::CodexOpen),
-            16 => Ok(Self::CodexData),
             _ => Err(invalid("unknown frame type")),
         }
     }
@@ -298,6 +294,9 @@ mod tests {
     #[test]
     fn rejects_invalid_frames_and_attach_arguments() {
         assert!(decode_header([1, 0, 0, 64, 1]).is_err());
+        for retired in [15, 16] {
+            assert!(decode_header([retired, 0, 0, 0, 0]).is_err());
+        }
         assert!(decode_header([99, 0, 0, 0, 0]).is_err());
         assert!(Size::decode(&[0; 4]).is_err());
         assert!(validate_name("--create").is_err());

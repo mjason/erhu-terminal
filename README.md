@@ -39,7 +39,6 @@ cargo fmt --all --check
 | `SPC n` | 创建标签页 |
 | `SPC /` | 搜索当前窗格的历史输出 |
 | `SPC m` | 打开资源监控 |
-| `SPC c` | 查看 Codex App Server 和最近对话 |
 | `SPC w m h/j/k/l` | 将焦点移到左 / 下 / 上 / 右侧 pane |
 | `SPC w r g` / `SPC w r s` | 放大 / 缩小当前 pane |
 | `SPC w f` / `SPC w x` | 切换当前 pane 的全屏状态 / 关闭当前 pane |
@@ -59,18 +58,6 @@ cargo fmt --all --check
 底栏右侧显示 CPU、系统内存和可用的 NVIDIA GPU 利用率。空间不足时先隐藏资源摘要。按 `Ctrl-D`、`m` 打开浮动监控面板，查看每个逻辑 CPU 的利用率、内存和逐卡 GPU 指标。上下键或 `j`、`k` 滚动，`Esc` 或 `q` 关闭。也可以直接运行 `erhu stats`，或者用 `erhu stats --once` 打印一份快照。
 
 运行中的会话在同一用户的临时目录共用每秒更新的快照。Linux 通过 `/proc` 采集 CPU 和内存，有 NVIDIA 驱动时动态加载 NVML。没有独立显存指标的 NVIDIA GB10 显示共享系统内存。macOS 使用 Mach 接口提供每核 CPU 和内存，Apple Silicon 标记为统一内存。macOS 目前没有 GPU 利用率采集。通过 SSH 或 QUIC 打开远端会话时，监控显示远端机器的指标。
-
-## Erhu Codex
-
-运行 `erhu service` 后，在项目目录执行 `erhu-codex`，打开原生 Codex TUI。工作目录取自调用命令的地方，也可以用 `erhu-codex -C /path/to/project` 显式指定。安装器提供 `erhu-codex` 命令，Erhu 窗格里也会注入同名命令。从源码试用可以运行 `target/debug/erhu codex`。
-
-- `erhu-codex resume THREAD_ID` 恢复已有的 Codex 对话。
-- `erhu-codex server start` 启动共享的 App Server，`server status` 查看状态，`server stop` 停止它。第一次打开对话也会自动启动。
-- Codex 的安装、登录与更新沿用原生 Codex CLI。已验证 Codex CLI 0.172.0。Erhu 使用主机上的 Codex，服务账号可通过环境变量 `ERHU_CODEX_BIN` 指定可执行文件。如果 Codex 依赖 NVM 的 Node.js，远端首次启动前应把相应的 bin 目录加入服务的 PATH，或者先在本机运行 `erhu-codex server start`。
-
-按 `Ctrl-D`、`c` 查看 App Server 状态、版本、控制端数量和最近 20 段对话。选择对话可看目录和 thread ID，按 `r` 刷新。用 `s` 启动 App Server，或按 `x`、`y` 确认停止。
-
-退出本机 TUI 会交出对话控制权。远端客户端可以用同一个 thread ID 连接。若要交接正在跑的回合，关闭本机终端即可。Codex 自带的中断操作会结束当前回合。停止整个 App Server 或重启 `erhu service` 会中断在跑的回合，仍可恢复已保存的对话。Swift 对接见 [Codex QUIC 协议](docs/remote-protocol.md#codex)。
 
 ## 会话管理
 

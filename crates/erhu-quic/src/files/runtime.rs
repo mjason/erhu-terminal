@@ -73,19 +73,23 @@ pub fn install_commands(executable: &Path) -> Result<PathBuf> {
     executable.hash(&mut hash);
     let bin = directory()?.join(format!("bin-{:x}", hash.finish()));
     fs::create_dir_all(&bin)?;
+    match fs::remove_file(bin.join("erhu-codex")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let executable = executable
         .to_str()
         .context("Erhu executable path is not UTF-8")?;
     let quoted = format!("'{}'", executable.replace('\'', "'\\''"));
     for (name, action) in [
-        ("erhu-get", "__file get"),
-        ("erhu-put", "__file put"),
-        ("erhu-wv", "__file preview"),
-        ("erhu-codex", "codex"),
+        ("erhu-get", "get"),
+        ("erhu-put", "put"),
+        ("erhu-wv", "preview"),
     ] {
         use std::io::Write;
         let mut script = tempfile::NamedTempFile::new_in(&bin)?;
-        writeln!(script, "#!/bin/sh\nexec {quoted} {action} \"$@\"")?;
+        writeln!(script, "#!/bin/sh\nexec {quoted} __file {action} \"$@\"")?;
         script
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o700))?;

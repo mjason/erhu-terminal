@@ -397,7 +397,7 @@ index b62f581..2d336ec 100644
 +
              if content.contains("{name}") {
                  content = content.replace("{name}", tab_name);
-@@ -419,4 +472,104 @@ impl TabsWidget {
+@@ -419,4 +472,101 @@ impl TabsWidget {
  }
 
 +#[derive(Clone, Copy)]
@@ -415,11 +415,8 @@ index b62f581..2d336ec 100644
 +impl TabProcess {
 +    fn from_command(argv: &[String], icons: TabProcessIcons) -> Self {
 +        let name = argv.first().and_then(|command| process_basename(command));
-+        // The PTY reports the process-group leader. For wrapped Codex that can
-+        // be the Erhu launcher or the Node shim while Codex renders the pane.
++        // The PTY can report the Node shim while the native Codex CLI is running.
 +        let codex_launcher = match name {
-+            Some("erhu-codex") => true,
-+            Some("erhu") => argv.get(1).is_some_and(|arg| arg == "codex"),
 +            Some("node" | "nodejs") => argv.get(1).is_some_and(|script| {
 +                process_basename(script) == Some("codex")
 +                    || script.ends_with("/@openai/codex/bin/codex.js")

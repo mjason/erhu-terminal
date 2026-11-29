@@ -1,5 +1,3 @@
-mod codex;
-
 use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,7 +16,6 @@ fn cli() -> Command {
                 .about("Show this machine's CPU, memory, and GPU usage")
                 .arg(flag("once", "Print one sample and exit")),
         )
-        .subcommand(Command::new("codex").about("Open Codex or manage its App Server"))
         .subcommand(Command::new("sessions").about("Open the interactive session manager"))
         .subcommand(
             Command::new("service")
@@ -111,20 +108,9 @@ fn file(name: &'static str, help: &'static str) -> Arg {
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os();
-    let alias = args
-        .next()
-        .as_deref()
-        .and_then(|value| std::path::Path::new(value).file_name())
-        == Some(OsStr::new("erhu-codex"));
-    let first = if alias {
-        Some("codex".into())
-    } else {
-        args.next()
-    };
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
     let result = match first.as_deref().and_then(OsStr::to_str) {
-        Some("codex") => codex::run(args),
-        Some("__codex-inspect") => codex::inspect(),
         Some("service" | "connect" | "remote-ls") => {
             let (command, args) = cli()
                 .get_matches()

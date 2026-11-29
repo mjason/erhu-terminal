@@ -6,7 +6,7 @@
 
 使用 QUIC 可靠字节流，默认 UDP 端口为 `28473`，TLS ALPN 为区分大小写的 ASCII `erhu/2`。客户端按连接使用的 DNS 名或 IP 校验证书 SAN，并验证可信 CA。应用认证使用 32 字节令牌。CLI 的令牌文件为 64 个十六进制字符，去除首尾空白后解码为原始字节。
 
-完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach` 或 `AttachWithInputMethod` 连接终端，用 `ListSessions` 查询会话，或用 `CodexOpen` 连接 Codex。附加终端后，服务端可在同一连接上主动打开额外的双向流，每条处理一个文件操作或一次网页预览。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
+完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach` 或 `AttachWithInputMethod` 连接终端，或用 `ListSessions` 查询会话。附加终端后，服务端可在同一连接上主动打开额外的双向流，每条处理一个文件操作或一次网页预览。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
 
 所有流使用相同帧头，其后紧跟 payload。
 
@@ -34,8 +34,6 @@
 | 12 | `InputMethod` | 服务端 → 客户端 | 1 字节操作码，接 32 字节 ASCII 十六进制作用域 ID |
 | 13 | `Takeover` | 客户端 → 服务端 | 大端 UInt32 请求 ID，接大端 UInt16 列数和行数 |
 | 14 | `TakeoverResult` | 服务端 → 客户端 | 大端 UInt32 请求 ID、UInt8 状态、大端 UInt16 分离数量、可选 UTF-8 错误文字 |
-| 15 | `CodexOpen` | 客户端 → 服务端 | 32 字节令牌 |
-| 16 | `CodexData` | 双向 | Codex JSONL 字节片段 |
 
 `Attach` 中会话名从偏移 36 开始。会话名可为零字节，代表默认会话 `main`。空会话名后可直接追加 `00` 和客户端名。非空会话名和可选客户端名各为 1～64 个 ASCII 字母、数字、连字符或下划线，首字符为字母或数字。无客户端名时省略整个后缀。客户端名在同一服务的在线连接中唯一。服务端未收到名字时分配 `client-N`。窗口维度各为 1～1000 个字符格。
 
@@ -96,34 +94,6 @@ TakeoverResult  0e 00 00 00 07  00 00 00 2a 00 00 01
 `SessionList` payload 是 UTF-8 JSON，例如 `{"default":"main","sessions":["main","work"]}`。`sessions` 只列出当前运行且可用 `Attach` 命名连接的会话，按名称排序。查询结果是快照，会话可能在查询和连接之间发生变化。
 
 要进入列表中的会话，客户端新建 QUIC 连接并发送带相应名称的 `Attach`。命令行等价操作是 `erhu remote-ls HOST --ca ca.pem --token-file token`。
-
-## Codex
-
-主机上的原生 Codex TUI 通过 Unix socket 连接 App Server，Erhu 保留 Codex 原生消息。以下分帧、大小限制和历史分页规则适用于客户端的 Erhu QUIC 连接。
-
-Codex 使用独立的 `erhu/2` 连接。TLS 验证使用相同的主机名或 IP、CA 和 UDP 端口。客户端在一条双向流发送 `CodexOpen`（15），payload 是原始 32 字节令牌。服务端认证后按需启动主机的 Codex App Server，返回空 payload 的 `Ready`（2），启动或认证失败返回 UTF-8 `Error`（8）并关闭流。Swift 首次等待建议至少 15 秒。
-
-双方发送 `CodexData`（16）。载荷是同一方向的 UTF-8 字节流，每个 JSON 对象以 LF 结束。一个对象可以跨多帧，一帧也可以包含多个对象。单帧最多 16 KiB，单个 JSON 对象最多 8 MiB。先按字节分行，再解码 UTF-8 和 JSON。客户端发送带非负整数 `id` 的请求，同一连接上的未完成请求使用不同 ID。服务端用同 ID 返回 `result` 或 `error`（含 `code` 和 `message`），期间会穿插 Codex 通知和从服务器发起的请求。
-
-| 请求 `method` | `params` 与行为 |
-| --- | --- |
-| `thread/list` | 使用 Codex 的筛选和分页参数，例如 `cwd`。返回原生 Codex 列表结果，暂无控制权也可查询。 |
-| `erhu/create` | 提供主机上已存在的绝对路径 `cwd`，创建对话并取得控制权。 |
-| `erhu/attach` | 提供 `threadId` 和可选的 `after` 游标，恢复或连接同一段对话，并取得控制权。 |
-| `thread/read`、`thread/turns/list`、`thread/items/list` | 读取当前附加对话，分页参数沿用 Codex。 |
-| `turn/start` | 传入 Codex 的 `input` 数组，例如 `[{"type":"text","text":"继续","text_elements":[]}]`。 |
-| `turn/interrupt` | 传入活动回合的 `turnId`。 |
-| `erhu/reply` | 传入 Codex 服务器请求的 `requestId` 和原生响应对象 `result`。 |
-
-`erhu/create` 和 `erhu/attach` 的结果包含 `session`（原生 Codex 的 start/resume 结果）、`pending`（当前会话尚未解决的服务器请求）、`events`、`cursor` 和 `historyRequired`。用 `session.thread.id` 保存 ID。过大的历史回复以 `session.historyTruncated: true` 返回线程元数据，客户端可再分页读取。超限的历史页返回 `response_too_large`，客户端可缩小页大小。服务端为其他请求填入当前控制的 `threadId`。回合使用主机和对话已有的工作目录与审批策略。
-
-`cursor` 是 `{"epoch":"进程代号","seq":123}`。同一 epoch 的事件按 `seq` 递增，由于过滤了其他对话，可以有跳号。应用重放的 `events` 后记录返回的游标，随后按收到的实时事件更新它。重连时在 `erhu/attach` 的 `params.after` 传最后应用的游标。首次附加、游标过期或 App Server 重启时，`historyRequired` 为 `true`，使用 `session.thread.turns` 或主机 Codex 支持的历史读取请求补全视图，并处理事件中的进行中回合。按 Codex 的回合和条目 ID 合并历史和实时内容，按服务器请求 ID 合并 `pending` 和实时审批。Erhu 最多保留 256 条事件或 1 MiB 原始数据，进程之间无需沿用旧 epoch。
-
-使用 `method` 区分事件和响应。带 `method` 和 `id` 的消息是 Codex 向客户端发起的请求，例如命令审批，和客户端请求 ID 属于不同的命名空间。用 `erhu/reply` 回答，收到 `serverRequest/resolved` 后清理对应提示。客户端应显示审批的命令、路径和说明，并按 Codex 请求允许的选项发送用户决定。使用 `item/agentMessage/delta` 追加输出，按 `item/completed` 更新最终内容。
-
-同一时刻一个 thread 有一个控制端。遇到 `thread_busy` 错误，关闭主机的 `erhu-codex` TUI 或让另一 QUIC 客户端发送空 `Detach`（6）或断开，再发 `erhu/attach`。Erhu 持有 App Server 的订阅，因此客户端离开后回合仍可继续执行。客户端重连后重新 attach，再读取 Codex 历史和待处理请求。收到 `erhu/resyncRequired` 时应重新连接并使用同一 ID 读取状态，收到 `erhu/serverClosed` 时可重新连接，恢复已保存的会话。服务启停由主机上的 `erhu-codex server` 管理。
-
-事件和 Codex 原生字段见 [Codex App Server 文档](https://developers.openai.com/codex/app-server/)。
 
 ## 服务端发起的操作流
 

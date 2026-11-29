@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::{
-    TERMINAL_TYPE, codex,
+    TERMINAL_TYPE,
     files::{
         broker::{Hub, Registration},
         runtime::Socket,
@@ -45,9 +45,6 @@ pub async fn serve(config: Service, executable: PathBuf, running: RunningSession
     let mut connections = JoinSet::new();
     let mut transfers = JoinSet::new();
     let socket = Socket::bind()?;
-    let codex_socket = codex::ControlSocket::bind()?;
-    let codex_manager = codex::Manager::default();
-    let mut codex_local = JoinSet::new();
     let hub = Hub::default();
     let input_methods = Arc::new(Registry::default());
     sessions::ensure_main(&executable, running).await?;
@@ -72,16 +69,6 @@ pub async fn serve(config: Service, executable: PathBuf, running: RunningSession
                     eprintln!("erhu file relay: {error:#}");
                 }
             }
-            Some(result) = codex_local.join_next() => {
-                if let Ok(Err(error)) = result {
-                    eprintln!("erhu Codex control: {error:#}");
-                }
-            }
-            local = codex_socket.listener.accept(), if codex_local.len() < 32 => {
-                let (stream, _) = local?;
-                let manager = codex_manager.clone();
-                codex_local.spawn(async move { manager.local(stream).await });
-            }
             local = socket.listener.accept(), if transfers.len() < 64 => {
                 let (stream, _) = local?;
                 let hub = hub.clone();
@@ -97,10 +84,9 @@ pub async fn serve(config: Service, executable: PathBuf, running: RunningSession
                 let executable = executable.clone();
                 let hub = hub.clone();
                 let input_methods = input_methods.clone();
-                let codex = codex_manager.clone();
                 connections.spawn(async move {
                     let connection = timeout(Duration::from_secs(10), incoming).await??;
-                    handle(connection, &token, &executable, hub, running, &input_methods, codex).await
+                    handle(connection, &token, &executable, hub, running, &input_methods).await
                 });
             }
         }
@@ -108,7 +94,6 @@ pub async fn serve(config: Service, executable: PathBuf, running: RunningSession
     endpoint.close(0_u8.into(), b"service stopping");
     connections.shutdown().await;
     transfers.shutdown().await;
-    codex_local.shutdown().await;
     endpoint.wait_idle().await;
     Ok(())
 }
@@ -120,7 +105,6 @@ async fn handle(
     hub: Hub,
     running: RunningSessions,
     input_methods: &Registry,
-    codex_manager: codex::Manager,
 ) -> Result<()> {
     let (mut send, mut recv) = timeout(Duration::from_secs(10), connection.accept_bi()).await??;
     let mut payload = [0; MAX_PAYLOAD];
@@ -129,13 +113,6 @@ async fn handle(
         stream::receive(&mut recv, &mut payload),
     )
     .await??;
-    if kind == Kind::CodexOpen {
-        if !bool::from(token.ct_eq(bytes)) {
-            stream::send(&mut send, Kind::Error, b"Codex access rejected").await?;
-            return finish(&mut send).await;
-        }
-        return codex::serve(codex_manager, send, recv).await;
-    }
     if kind == Kind::ListSessions {
         if !bool::from(token.ct_eq(bytes)) {
             stream::send(&mut send, Kind::Error, b"session list rejected").await?;
