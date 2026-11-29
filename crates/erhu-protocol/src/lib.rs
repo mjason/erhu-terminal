@@ -29,6 +29,7 @@ pub enum Kind {
     Takeover = 13,
     TakeoverResult = 14,
     ClipboardUpload = 25,
+    ClipboardFileUpload = 26,
 }
 
 impl TryFrom<u8> for Kind {
@@ -51,6 +52,7 @@ impl TryFrom<u8> for Kind {
             13 => Ok(Self::Takeover),
             14 => Ok(Self::TakeoverResult),
             25 => Ok(Self::ClipboardUpload),
+            26 => Ok(Self::ClipboardFileUpload),
             _ => Err(invalid("unknown frame type")),
         }
     }
