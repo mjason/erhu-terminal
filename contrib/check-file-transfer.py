@@ -4,6 +4,7 @@
 import http.cookiejar
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -78,6 +79,12 @@ def smoke(binary, root):
         opener.write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$ERHU_TEST_PREVIEW_URL"\n')
         opener.chmod(0o700)
 
+    def peer_pid(path):
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.connect(str(path))
+            credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            return struct.unpack("3i", credentials)[0]
+
     server = None
     main_socket = None
     created = None
@@ -96,12 +103,6 @@ def smoke(binary, root):
         def remote_sessions():
             return run(binary, "remote-ls", "127.0.0.1", *remote_args,
                        "--token-file", "token").stdout.splitlines()
-
-        def peer_pid(path):
-            with socket.socket(socket.AF_UNIX) as peer:
-                peer.connect(str(path))
-                credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-                return struct.unpack("3i", credentials)[0]
 
         def find_main_socket(previous_pid=None):
             for entry in (root / "socket").rglob("*"):
@@ -314,6 +315,15 @@ def smoke(binary, root):
         if server is not None:
             server.terminate()
             server.wait(timeout=10)
+        # kill-session requests termination asynchronously. Wait for each live
+        # session server to finish writing its snapshot before removing root.
+        session_fds = []
+        for path in (root / "socket").rglob("*"):
+            if path.is_socket():
+                try:
+                    session_fds.append(os.pidfd_open(peer_pid(path)))
+                except OSError:
+                    pass
         if main_socket is not None:
             try:
                 os.kill(peer_pid(main_socket), signal.SIGTERM)
@@ -324,6 +334,12 @@ def smoke(binary, root):
         run(binary, "kill-session", "files-smoke", check=False)
         run(binary, "kill-session", "files-other", check=False)
         tmux("kill-server", check=False)
+        try:
+            for fd in session_fds:
+                assert select.select([fd], [], [], 10)[0], "session server did not exit"
+        finally:
+            for fd in session_fds:
+                os.close(fd)
 
 
 if __name__ == "__main__":
