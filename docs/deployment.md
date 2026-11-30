@@ -120,6 +120,10 @@ credentials="${XDG_CONFIG_HOME:-$HOME/.config}/erhu/credentials"
 
 Erhu 的 systemd 用户单元使用 `KillMode=control-group`。停止或重启会结束服务创建的会话及其窗格进程，远程连接也会断开。服务启动后会创建新的 `main`，可以重跑 `erhu connect` 进入。升级旧部署时，先用新版 `deploy/erhu.service` 更新用户单元，执行 `systemctl --user daemon-reload`，再重启服务。
 
+## 下载 main 的预编译包
+
+每次推送到 `main` 都会为 Linux x86_64 和 aarch64 构建预编译包，也可以在 GitHub Actions 中手动运行 Release Erhu。打开对应提交的工作流运行，在 Artifacts 中选择 `erhu-linux-x86_64` 或 `erhu-linux-aarch64`。解开下载的 ZIP 后，按本文开头的步骤校验并安装其中的发行包。访问私有仓库的构建产物需要登录有读取权限的 GitHub 账户。
+
 ## 发布到 GitHub
 
 在本项目的 GitHub 仓库配置远端后，将工作区版本与计划发布的 Git 标签对齐。例如 `Cargo.toml` 中版本为 `0.1.1` 时，使用 `v0.1.1`。提交版本变更，再推送提交和标签。

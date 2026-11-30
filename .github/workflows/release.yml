@@ -1,7 +1,9 @@
 name: Release Erhu
 
 on:
+  workflow_dispatch:
   push:
+    branches: [main]
     tags:
       - 'v*'
 
@@ -32,9 +34,11 @@ jobs:
         run: |
           cargo test-fast --locked
           cargo build --release --locked -p erhu
-          test "$(target/release/erhu --version)" = "erhu ${GITHUB_REF_NAME#v}"
           python3 contrib/check-session-manager.py target/release/erhu
           python3 contrib/check-file-transfer.py target/release/erhu
+      - name: Verify release version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "$(target/release/erhu --version)" = "erhu ${GITHUB_REF_NAME#v}"
       - name: Package the binary
         run: ./scripts/package-release.sh
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -44,6 +48,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-24.04
     permissions:
