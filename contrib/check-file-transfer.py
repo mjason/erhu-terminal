@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
@@ -256,12 +256,14 @@ def smoke(binary, root):
             raise AssertionError("preview accepted a request without the preview grant")
         shell("kill %1")
 
+        endpoint = urlsplit(origin)
+
         def preview_stopped():
             try:
-                browser.open(origin + "/index.html", timeout=1)
-            except URLError:
+                with socket.create_connection((endpoint.hostname, endpoint.port), timeout=1):
+                    return False
+            except ConnectionRefusedError:
                 return True
-            return False
 
         wait(preview_stopped)
         tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", "second",
