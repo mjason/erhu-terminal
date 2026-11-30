@@ -1,4 +1,5 @@
 pub(crate) mod broker;
+pub(crate) mod clipboard;
 mod preview;
 pub(crate) mod runtime;
 mod tree;

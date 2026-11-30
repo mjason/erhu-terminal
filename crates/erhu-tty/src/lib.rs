@@ -139,7 +139,7 @@ pub fn spawn_pty(mut command: Command, cols: u16, rows: u16) -> io::Result<(Term
     unsafe {
         command.pre_exec(|| {
             unistd::setsid()?;
-            ioctl_result(libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0))
+            ioctl_result(libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0))
         });
     }
     Ok((master, command.spawn()?))
