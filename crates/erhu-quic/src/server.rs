@@ -47,7 +47,7 @@ pub async fn serve(config: Service, executable: PathBuf, running: RunningSession
     let mut connections = JoinSet::new();
     let mut transfers = JoinSet::new();
     let socket = Socket::bind()?;
-    let clipboard = Arc::new(ClipboardUploads::new()?);
+    let clipboard = Arc::new(ClipboardUploads::new(&crate::files::runtime::directory()?)?);
     let hub = Hub::default();
     let input_methods = Arc::new(Registry::default());
     sessions::ensure_main(&executable, running).await?;
@@ -149,15 +149,8 @@ async fn handle(
             (&[][..], None)
         };
         if bool::from(token.ct_eq(credential)) {
-            let result = timeout(
-                Duration::from_secs(25),
-                clipboard.receive(name, &mut send, &mut recv),
-            )
-            .await;
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => wire::error(&mut send, &error).await,
-                Err(error) => wire::error(&mut send, &error.into()).await,
+            if let Err(error) = clipboard.receive(name, &mut send, &mut recv).await {
+                wire::error(&mut send, &error).await;
             }
         } else {
             stream::send(&mut send, Kind::Error, b"clipboard upload rejected").await?;
