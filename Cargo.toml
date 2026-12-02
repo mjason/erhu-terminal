@@ -14,6 +14,7 @@ resolver = "3"
 version = "0.1.1"
 edition = "2024"
 publish = false
+license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1.0"

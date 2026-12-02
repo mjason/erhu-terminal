@@ -34,7 +34,7 @@ install -m 0755 -- "$binary" "$stage/$name/erhu"
 install -m 0755 -- "$repo/install.sh" "$stage/$name/"
 install -m 0755 -- "$repo/deploy/setup-server.sh" "$stage/$name/deploy/"
 install -m 0644 -- "$repo/deploy/erhu.service" "$stage/$name/deploy/"
-install -m 0644 -- "$repo/docs/deployment.md" "$stage/$name/"
+install -m 0644 -- "$repo/docs/deployment.md" "$repo/LICENSE" "$stage/$name/"
 install -m 0644 -- "$repo/deploy/licenses/zellij.LICENSE" \
     "$repo/crates/erhu/assets/vendor/zjstatus.LICENSE" "$stage/$name/licenses/"
 

@@ -4,7 +4,17 @@
 
 Ubuntu 24.04 是首发构建基线。根据 `uname -m` 选择 `x86_64` 或 `aarch64` 包。目标机器需要 OpenSSL 3 和 zlib 的运行库。Ubuntu 24.04 对应 `libssl3t64` 和 `zlib1g`。配置服务端证书时还需要 `openssl` 命令。
 
-从同一个 GitHub Release 下载对应的 `.tar.gz` 和 `.tar.gz.sha256`。在下载目录中校验、解包并安装。这里以 ARM64 为例。
+使用预编译版一键安装到当前用户目录：
+
+```sh
+curl -fsSL https://github.com/mjason/erhu-terminal/releases/latest/download/get-erhu.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+erhu --version
+```
+
+指定版本时，在管道右侧使用 `ERHU_VERSION=v0.1.1 sh`。安装到系统目录时使用 `sudo sh -s -- --system`。需要部署 systemd 服务时，下载完整发行包以取得下文的证书脚本及服务单元。
+
+也可以从同一个 GitHub Release 下载对应的 `.tar.gz` 和 `.tar.gz.sha256`。在下载目录中校验、解包并安装。这里以 ARM64 为例。
 
 ```sh
 package=erhu-v0.1.1-linux-aarch64.tar.gz
@@ -122,7 +132,7 @@ Erhu 的 systemd 用户单元使用 `KillMode=control-group`。停止或重启�
 
 ## 下载 main 的预编译包
 
-每次推送到 `main` 都会为 Linux x86_64 和 aarch64 构建预编译包，也可以在 GitHub Actions 中手动运行 Release Erhu。打开对应提交的工作流运行，在 Artifacts 中选择 `erhu-linux-x86_64` 或 `erhu-linux-aarch64`。解开下载的 ZIP 后，按本文开头的步骤校验并安装其中的发行包。访问私有仓库的构建产物需要登录有读取权限的 GitHub 账户。
+每次推送到 `main` 都会为 Linux x86_64 和 aarch64 构建预编译包，也可以在 GitHub Actions 中手动运行 Release Erhu。打开对应提交的工作流运行，在 Artifacts 中选择 `erhu-linux-x86_64` 或 `erhu-linux-aarch64`。解开下载的 ZIP 后，按本文开头的步骤校验并安装其中的发行包。稳定版从 GitHub Releases 匿名下载。
 
 ## 发布到 GitHub
 

@@ -2,6 +2,16 @@
 
 Erhu 将 Zellij 作为 Rust 库编译进同一个 `erhu` 命令。`erhu service` 在 Linux 上监听 QUIC，为远程终端附加、文件传输和网页预览提供 `erhu/2` 协议。
 
+## Linux 一键安装
+
+在 x86_64 或 ARM64 Linux 上运行以下命令，安装器会选择最新稳定版、校验 SHA-256，再安装到 `~/.local/bin/erhu`。
+
+```sh
+curl -fsSL https://github.com/mjason/erhu-terminal/releases/latest/download/get-erhu.sh | sh
+```
+
+构建基线为 Ubuntu 24.04。需要配置远程服务和证书时，参见 [安装和部署](docs/deployment.md)。也可以从 [GitHub Releases](https://github.com/mjason/erhu-terminal/releases/latest) 手动下载。
+
 | Crate | 职责 |
 | --- | --- |
 | `erhu` | 单一可执行文件。运行 Zellij distribution，分发 `service` 和 `connect`。 |
@@ -155,3 +165,7 @@ erhu --version
 先在服务端和客户端构建同一个版本，再按部署指南更新 systemd 单元并重启服务。重启会断开远端连接并结束服务创建的会话。重新连接即可进入新版服务创建的 `main`。
 
 制作正式发行版时更新 workspace 版本并打 Git 标签，为每个平台发布对应二进制和校验和。保留上一版二进制，回滚时切回它并重启服务。应用版本号和 QUIC ALPN 分别管理。改变线上帧格式时同步更新协议文档和客户端。
+
+## 许可证
+
+Erhu 自有代码使用 [MIT 许可证](LICENSE)。发行包中的第三方许可证位于 `licenses/`。
