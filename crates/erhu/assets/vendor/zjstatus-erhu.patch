@@ -1,5 +1,5 @@
 diff --git a/src/bin/zjstatus.rs b/src/bin/zjstatus.rs
-index 0713b05..675f94b 100644
+index 0713b05..9d9a6fb 100644
 --- a/src/bin/zjstatus.rs
 +++ b/src/bin/zjstatus.rs
 @@ -3,3 +3,9 @@ use zellij_tile::prelude::*;
@@ -37,11 +37,15 @@ index 0713b05..675f94b 100644
 +            .and_then(|count| count.parse().ok());
 +        self.status_pane_id = get_plugin_ids().plugin_id;
          self.userspace_configuration = configuration;
-@@ -107,2 +126,3 @@ impl ZellijPlugin for State {
+@@ -101,2 +120,3 @@ impl ZellijPlugin for State {
+             cols: 0,
++            tab_label_width: None,
+             command_results: BTreeMap::new(),
+@@ -107,2 +127,3 @@ impl ZellijPlugin for State {
              tabs: Vec::new(),
 +            tab_processes: BTreeMap::new(),
              sessions: Vec::new(),
-@@ -175,3 +195,6 @@ impl ZellijPlugin for State {
+@@ -175,3 +196,6 @@ impl ZellijPlugin for State {
 
 -        self.state.cols = cols;
 +        if self.state.cols != cols {
@@ -49,7 +53,7 @@ index 0713b05..675f94b 100644
 +            self.state.cols = cols;
 +        }
 
-@@ -382,3 +405,16 @@ impl State {
+@@ -382,3 +406,16 @@ impl State {
                  set_timeout(REFRESH_INTERVAL_SECONDS);
 +                self.refresh_metrics();
                  self.state.cache_mask = 0;
@@ -66,7 +70,7 @@ index 0713b05..675f94b 100644
 +                    self.state.cache_mask = UpdateEventMask::Tab as u8;
 +                }
 
-@@ -392,2 +428,46 @@ impl State {
+@@ -392,2 +429,46 @@ impl State {
 
 +impl State {
 +    fn refresh_metrics(&mut self) {
@@ -114,7 +118,7 @@ index 0713b05..675f94b 100644
 +
  fn register_widgets(configuration: &BTreeMap<String, String>) -> BTreeMap<String, Arc<dyn Widget>> {
 diff --git a/src/config.rs b/src/config.rs
-index 4b4dbc1..e1eb175 100644
+index 4b4dbc1..9af0c97 100644
 --- a/src/config.rs
 +++ b/src/config.rs
 @@ -9,3 +9,3 @@ use crate::{
@@ -122,20 +126,43 @@ index 4b4dbc1..e1eb175 100644
 -    widgets::{command::CommandResult, notification, widget::Widget},
 +    widgets::{command::CommandResult, notification, tabs::TabProcess, widget::Widget},
  };
-@@ -22,2 +22,3 @@ pub struct ZellijState {
+@@ -16,2 +16,3 @@ pub struct ZellijState {
+     pub cols: usize,
++    pub tab_label_width: Option<usize>,
+     pub command_results: BTreeMap<String, CommandResult>,
+@@ -22,2 +23,3 @@ pub struct ZellijState {
      pub tabs: Vec<TabInfo>,
 +    pub tab_processes: BTreeMap<usize, TabProcess>,
      pub sessions: Vec<SessionInfo>,
-@@ -81,2 +82,3 @@ pub struct ModuleConfig {
+@@ -81,2 +83,4 @@ pub struct ModuleConfig {
      pub right_parts: Vec<FormattedPart>,
 +    optional_right_parts: Vec<FormattedPart>,
++    fitted_tabs: Option<FittedTabs>,
      pub format_space: FormattedPart,
-@@ -167,2 +169,3 @@ impl ModuleConfig {
+@@ -92,2 +96,10 @@ pub struct ModuleConfig {
+
++#[derive(Debug)]
++struct FittedTabs {
++    budget: usize,
++    full: String,
++    label_width: usize,
++    rendered: String,
++}
++
+ impl ModuleConfig {
+@@ -167,2 +179,4 @@ impl ModuleConfig {
              right_parts: parts_from_config(Some(&right_parts_config.to_owned()), config),
++            fitted_tabs: None,
 +            optional_right_parts: parts_from_config(config.get("format_right_optional"), config),
              format_space: FormattedPart::from_format_string(format_space_config, config),
-@@ -227,2 +230,9 @@ impl ModuleConfig {
+@@ -181,3 +195,3 @@ impl ModuleConfig {
+         &mut self,
+-        state: ZellijState,
++        mut state: ZellijState,
+         mouse: Mouse,
+@@ -227,2 +241,10 @@ impl ModuleConfig {
 
++        let output_left = self.fit_tab_labels(output_left, &output_right, &mut state, &widget_map);
 +        let optional = self.optional_right(
 +            &output_left,
 +            &output_center,
@@ -144,12 +171,21 @@ index 4b4dbc1..e1eb175 100644
 +            &widget_map,
 +        );
          let (output_left, output_center, output_right) = match self.hide_on_overlength {
-@@ -232,2 +242,4 @@ impl ModuleConfig {
+@@ -232,7 +254,11 @@ impl ModuleConfig {
 
 +        let extra_width = console::measure_text_width(&optional);
 +        let output_right = optional + &output_right;
          let mut offset = console::measure_text_width(&output_left);
-@@ -273,3 +285,9 @@ impl ModuleConfig {
+
+-        self.process_widget_click(click_pos, &self.left_parts, &widget_map, &state, 0);
++        if click_pos < offset {
++            self.process_widget_click(click_pos, &self.left_parts, &widget_map, &state, 0);
++        }
+
+-        if click_pos <= offset {
++        if click_pos < offset {
+             return;
+@@ -273,3 +299,9 @@ impl ModuleConfig {
 
 -        self.process_widget_click(click_pos, &self.right_parts, &widget_map, &state, offset);
 +        self.process_widget_click(
@@ -160,8 +196,14 @@ index 4b4dbc1..e1eb175 100644
 +            offset + extra_width,
 +        );
      }
-@@ -373,2 +391,9 @@ impl ModuleConfig {
+@@ -338,3 +370,3 @@ impl ModuleConfig {
+         &mut self,
+-        state: ZellijState,
++        mut state: ZellijState,
+         widget_map: BTreeMap<String, Arc<dyn Widget>>,
+@@ -373,2 +405,10 @@ impl ModuleConfig {
 
++        let output_left = self.fit_tab_labels(output_left, &output_right, &mut state, &widget_map);
 +        let optional = self.optional_right(
 +            &output_left,
 +            &output_center,
@@ -170,12 +212,70 @@ index 4b4dbc1..e1eb175 100644
 +            &widget_map,
 +        );
          let (output_left, output_center, output_right) = match self.hide_on_overlength {
-@@ -378,2 +403,3 @@ impl ModuleConfig {
+@@ -378,2 +418,3 @@ impl ModuleConfig {
 
 +        let output_right = optional + &output_right;
          if self.border.enabled {
-@@ -431,2 +457,29 @@ impl ModuleConfig {
+@@ -431,2 +472,87 @@ impl ModuleConfig {
 
++    // Shorten only an overflowing tab strip. Keep the full-width widget cache
++    // intact so a resize can restore the original titles immediately.
++    fn fit_tab_labels(
++        &mut self,
++        left: String,
++        right: &str,
++        state: &mut ZellijState,
++        widgets: &BTreeMap<String, Arc<dyn Widget>>,
++    ) -> String {
++        let budget = state
++            .cols
++            .saturating_sub(console::measure_text_width(right));
++        if !self.hide_on_overlength
++            || self.left_parts_config != "{tabs}"
++            || !self.center_parts_config.is_empty()
++            || console::measure_text_width(&left) <= budget
++        {
++            return left;
++        }
++        if let Some(cache) = &self.fitted_tabs
++            && cache.budget == budget
++            && cache.full == left
++        {
++            state.tab_label_width = Some(cache.label_width);
++            return cache.rendered.clone();
++        }
++        let Some(widget) = widgets.get("tabs") else {
++            return left;
++        };
++        let mut fitted = String::new();
++        let mut low = 1;
++        let mut high = budget;
++        let mut best = 0;
++        while low <= high {
++            let width = low + (high - low) / 2;
++            state.tab_label_width = Some(width);
++            let strip = widget.process("tabs", state);
++            if console::measure_text_width(&strip) <= budget {
++                fitted = strip;
++                best = width;
++                low = width + 1;
++            } else {
++                high = width - 1;
++            }
++        }
++        state.tab_label_width = Some(best);
++        if best == 0 {
++            fitted = widget.process("tabs", state);
++        }
++        self.fitted_tabs = Some(FittedTabs {
++            budget,
++            full: left,
++            label_width: best,
++            rendered: fitted.clone(),
++        });
++        fitted
++    }
++
 +    fn optional_right(
 +        &mut self,
 +        left: &str,
@@ -204,7 +304,13 @@ index 4b4dbc1..e1eb175 100644
 +    }
 +
      fn trim_output(
-@@ -464,6 +517,8 @@ impl ModuleConfig {
+@@ -461,2 +587,5 @@ impl ModuleConfig {
+
++            if a_count == 0 || b_count == 0 {
++                continue;
++            }
+             let overlap = match (a, b) {
+@@ -464,6 +593,8 @@ impl ModuleConfig {
                  (Part::Right, Part::Left) => a_count + b_count > cols,
 -                (Part::Left, Part::Center) => a_count > center_pos - (b_count / 2),
 -                (Part::Center, Part::Left) => b_count > center_pos - (a_count / 2),
@@ -221,8 +327,7 @@ diff --git a/src/widgets/session.rs b/src/widgets/session.rs
 index 9e27f6d..c0fb7b9 100644
 --- a/src/widgets/session.rs
 +++ b/src/widgets/session.rs
-@@ -1,11 +1,28 @@
- use std::collections::BTreeMap;
+@@ -2,9 +2,26 @@ use std::collections::BTreeMap;
 
 -use crate::{config::ZellijState, widgets::widget::Widget};
 +use crate::{config::ZellijState, render::FormattedPart, widgets::widget::Widget};
@@ -253,9 +358,7 @@ index 9e27f6d..c0fb7b9 100644
 +                .unwrap_or_default(),
 +        }
      }
- }
-@@ -13,8 +30,20 @@ impl SessionWidget {
- impl Widget for SessionWidget {
+@@ -14,6 +31,18 @@ impl Widget for SessionWidget {
      fn process(&self, _name: &str, state: &ZellijState) -> String {
 -        match &state.mode.session_name {
 -            Some(name) => name.to_owned(),
@@ -277,29 +380,23 @@ index 9e27f6d..c0fb7b9 100644
 +            .map(|part| part.format_string(&part.content.replace("{name}", &name)))
 +            .collect()
      }
-
 diff --git a/src/widgets/tabs.rs b/src/widgets/tabs.rs
-index b62f581..2d336ec 100644
+index b62f581..9cb1287 100644
 --- a/src/widgets/tabs.rs
 +++ b/src/widgets/tabs.rs
-@@ -2,6 +2,6 @@ use std::{cmp, collections::BTreeMap};
-
+@@ -3,4 +3,4 @@ use std::{cmp, collections::BTreeMap};
  use zellij_tile::{
 -    prelude::{InputMode, ModeInfo, PaneInfo, PaneManifest, TabInfo},
 -    shim::switch_tab_to,
 +    prelude::{InputMode, ModeInfo, PaneId, PaneInfo, PaneManifest, TabInfo},
 +    shim::{get_pane_running_command, switch_tab_to},
  };
-
-@@ -27,4 +27,6 @@ pub struct TabsWidget {
-     flashing_bell_indicator: Option<String>,
+@@ -28,2 +28,4 @@ pub struct TabsWidget {
      tab_display_count: Option<usize>,
 +    compact_below: usize,
 +    compact_format: Vec<FormattedPart>,
      tab_truncate_start_format: Vec<FormattedPart>,
-     tab_truncate_end_format: Vec<FormattedPart>,
-@@ -124,4 +126,12 @@ impl TabsWidget {
-             flashing_bell_indicator,
+@@ -125,2 +127,10 @@ impl TabsWidget {
              tab_display_count,
 +            compact_below: config
 +                .get("tab_compact_below")
@@ -310,9 +407,7 @@ index b62f581..2d336ec 100644
 +                .map(|value| FormattedPart::multiple_from_format_string(value, config))
 +                .unwrap_or_default(),
              tab_truncate_start_format,
-             tab_truncate_end_format,
-@@ -133,4 +143,12 @@ impl TabsWidget {
- impl Widget for TabsWidget {
+@@ -134,2 +144,10 @@ impl Widget for TabsWidget {
      fn process(&self, _name: &str, state: &ZellijState) -> String {
 +        if self.is_compact(state) {
 +            return state
@@ -323,40 +418,102 @@ index b62f581..2d336ec 100644
 +                .unwrap_or_default();
 +        }
          let mut output = "".to_owned();
-         let mut counter = 0;
-@@ -152,5 +170,5 @@ impl Widget for TabsWidget {
-
+@@ -153,3 +171,3 @@ impl Widget for TabsWidget {
          for tab in &tabs {
 -            let content = self.render_tab(tab, &state.panes, &state.mode);
 +            let content = self.render_tab(tab, state);
              counter += 1;
-
-@@ -180,4 +198,7 @@ impl Widget for TabsWidget {
-
+@@ -181,2 +199,5 @@ impl Widget for TabsWidget {
      fn process_click(&self, _name: &str, state: &ZellijState, pos: usize) {
 +        if self.is_compact(state) {
 +            return;
 +        }
          let mut offset = 0;
-         let mut counter = 0;
-@@ -213,5 +234,5 @@ impl Widget for TabsWidget {
-             counter += 1;
+@@ -187,23 +208,7 @@ impl Widget for TabsWidget {
+
+-        let active_pos = &state
+-            .tabs
+-            .iter()
+-            .find(|t| t.active)
+-            .expect("no active tab")
+-            .position
+-            + 1;
+-
+         if truncated_start > 0 {
+-            for f in &self.tab_truncate_start_format {
+-                let mut content = f.content.clone();
+-
+-                if content.contains("{count}") {
+-                    content = content.replace("{count}", (truncated_end).to_string().as_str());
+-                }
+-
+-                offset += console::measure_text_width(&f.format_string(&content));
+-
+-                if pos <= offset {
+-                    switch_tab_to(active_pos.saturating_sub(1) as u32);
+-                }
++            offset = marker_width(&self.tab_truncate_start_format, truncated_start);
++            if pos < offset {
++                switch_tab_to(tabs[0].position as u32);
++                return;
+             }
+@@ -214,3 +219,3 @@ impl Widget for TabsWidget {
 
 -            let mut rendered_content = self.render_tab(tab, &state.panes, &state.mode);
 +            let mut rendered_content = self.render_tab(tab, state);
 
-             if counter < tabs.len()
-@@ -252,4 +273,8 @@ impl Widget for TabsWidget {
+@@ -225,6 +230,6 @@ impl Widget for TabsWidget {
 
+-            if pos > offset && pos < offset + content_len {
++            if pos < offset + content_len {
+                 switch_tab_to(tab.position as u32 + 1);
+
+-                break;
++                return;
+             }
+@@ -234,16 +239,7 @@ impl Widget for TabsWidget {
+
+-        if truncated_end > 0 {
+-            for f in &self.tab_truncate_end_format {
+-                let mut content = f.content.clone();
+-
+-                if content.contains("{count}") {
+-                    content = content.replace("{count}", (truncated_end).to_string().as_str());
+-                }
+-
+-                offset += console::measure_text_width(&f.format_string(&content));
+-
+-                if pos <= offset {
+-                    switch_tab_to(cmp::min(active_pos + 1, state.tabs.len()) as u32);
+-                }
+-            }
++        if truncated_end > 0
++            && pos < offset + marker_width(&self.tab_truncate_end_format, truncated_end)
++            && let Some(last) = tabs.last()
++        {
++            switch_tab_to(last.position as u32 + 2);
+         }
+@@ -252,3 +248,19 @@ impl Widget for TabsWidget {
+
++fn marker_width(parts: &[FormattedPart], count: usize) -> usize {
++    parts
++        .iter()
++        .map(|part| {
++            console::measure_text_width(
++                &part.format_string(&part.content.replace("{count}", &count.to_string())),
++            )
++        })
++        .sum()
++}
++
  impl TabsWidget {
 +    fn is_compact(&self, state: &ZellijState) -> bool {
-+        state.cols < self.compact_below && !self.compact_format.is_empty()
++        (state.cols < self.compact_below || state.tab_label_width == Some(0))
++            && !self.compact_format.is_empty()
 +    }
 +
      fn select_format(&self, info: &TabInfo, mode: &ModeInfo) -> &Vec<FormattedPart> {
-         if info.active && mode.mode == InputMode::RenameTab {
-@@ -297,6 +322,13 @@ impl TabsWidget {
-     }
+@@ -298,4 +310,11 @@ impl TabsWidget {
 
 -    fn render_tab(&self, tab: &TabInfo, panes: &PaneManifest, mode: &ModeInfo) -> String {
 -        let formatters = self.select_format(tab, mode);
@@ -370,9 +527,7 @@ index b62f581..2d336ec 100644
 +        };
 +        let process = state.tab_processes.get(&tab.position);
          let mut output = "".to_owned();
-
-@@ -312,4 +344,25 @@ impl TabsWidget {
-             };
+@@ -313,2 +332,30 @@ impl TabsWidget {
 
 +            if content.contains("{process_icon}") {
 +                content =
@@ -392,13 +547,18 @@ index b62f581..2d336ec 100644
 +                } else {
 +                    tab_name
 +                };
-+                content = content.replace("{process_name}", label);
++                if let Some(width) = state.tab_label_width.filter(|w| *w > 0)
++                    && console::measure_text_width(label) > width
++                {
++                    content = content
++                        .replace("{process_name}", &console::truncate_str(label, width, "…"));
++                } else {
++                    content = content.replace("{process_name}", label);
++                }
 +            }
 +
              if content.contains("{name}") {
-                 content = content.replace("{name}", tab_name);
-@@ -419,4 +472,101 @@ impl TabsWidget {
- }
+@@ -420,2 +467,99 @@ impl TabsWidget {
 
 +#[derive(Clone, Copy)]
 +pub enum TabProcessIcons {
@@ -498,4 +658,3 @@ index b62f581..2d336ec 100644
 +}
 +
  pub fn get_tab_window(
-     tabs: &Vec<TabInfo>,

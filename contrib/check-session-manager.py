@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise stopping and deleting sessions in Erhu's TUI with isolated tmux clients."""
 
+import json
 import os
 import shlex
 import subprocess
@@ -101,6 +102,27 @@ def smoke(binary, root):
         wait(lambda: "c-snapshot" not in sessions(), "Snapshot still exists")
         keys("manager", "Escape")
         wait(lambda: closed("manager") and not sessions(), "Temporary manager session still exists")
+
+        start("tabs", "attach", "--create", "tab-test")
+        shown("tabs", "tab-test")
+        for index in range(1, 6):
+            name = f"{index}-整理远程终端状态栏和布局"
+            args = ("rename-tab", name) if index == 1 else ("new-tab", "--name", name)
+            run(binary, "--session", "tab-test", "action", *args)
+        labels = [f"{index}-整" for index in range(1, 6)]
+        def tab_bar():
+            return capture("tabs").splitlines()[-1]
+        wait(lambda: all(label in tab_bar() for label in labels) and "…" in tab_bar(),
+             "Long titles hid the tab strip")
+        # The first column of the first tab must be clickable after fitting.
+        keys("tabs", "-l", "\x1b[<0;1;36M\x1b[<0;1;36m")
+        def first_tab_active():
+            tabs = json.loads(run(binary, "--session", "tab-test", "action", "list-tabs", "--json"))
+            return next(tab["position"] for tab in tabs if tab["active"]) == 0
+        wait(first_tab_active, "Click on the fitted first tab missed")
+        tmux("resize-window", "-t", "tabs", "-x", "240", "-y", "36")
+        wait(lambda: all(f"{index}-整理远程终端状态栏和布局" in tab_bar()
+                         for index in range(1, 6)), "Wide terminal did not restore full labels")
     finally:
         for name in sessions():
             run(binary, "kill-session", name, check=False)
