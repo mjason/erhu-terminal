@@ -161,13 +161,15 @@ async fn handle(
         let _ = timeout(Duration::from_secs(5), connection.closed()).await;
         return Ok(());
     }
-    let request = Attach::decode(bytes);
-    let request = match (kind, request) {
-        (Kind::Attach | Kind::AttachWithInputMethod, Ok(request))
-            if bool::from(token.ct_eq(request.token)) =>
-        {
-            request
-        }
+    let handshake = match kind {
+        Kind::AttachWithCapabilities => erhu_protocol::decode_capabilities(bytes),
+        Kind::Attach => Ok((0, bytes)),
+        Kind::AttachWithInputMethod => Ok((erhu_protocol::SPC_IME, bytes)),
+        _ => Err(std::io::Error::other("unexpected attach frame")),
+    }
+    .and_then(|(mask, body)| Ok((mask, Attach::decode(body)?)));
+    let (mask, request) = match handshake {
+        Ok((mask, request)) if bool::from(token.ct_eq(request.token)) => (mask, request),
         _ => {
             stream::send(&mut send, Kind::Error, b"attach rejected").await?;
             return finish(&mut send).await;
@@ -204,6 +206,25 @@ async fn handle(
         .env_remove("ZELLIJ")
         .env_remove("ZELLIJ_SESSION_NAME")
         .env_remove("ZELLIJ_PANE_ID");
+    let listener = if mask & erhu_protocol::NATIVE_STATUS != 0 {
+        match tokio::net::UnixListener::bind(status.path().join("native")) {
+            Ok(listener) => {
+                command
+                    .env("TERM_PROGRAM", erhu_protocol::native_status::PROGRAM)
+                    .env(
+                        "TERM_PROGRAM_VERSION",
+                        status.path().file_name().context("missing bridge name")?,
+                    );
+                Some(listener)
+            }
+            Err(error) => {
+                eprintln!("erhu native status unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let (pty, mut child) = match spawn_pty(command, request.size.cols, request.size.rows) {
         Ok(terminal) => terminal,
         Err(error) => {
@@ -212,17 +233,41 @@ async fn handle(
             return finish(&mut send).await;
         }
     };
-    stream::send(&mut send, Kind::Ready, registration.id.as_bytes()).await?;
+    let native = if let Some(listener) = listener {
+        match crate::native_status::Channel::negotiate(listener, &connection).await {
+            Ok(channel) => Some(channel),
+            Err(error) => {
+                eprintln!("erhu native status fallback: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if kind == Kind::AttachWithCapabilities {
+        let mut enabled = mask & erhu_protocol::SPC_IME;
+        if native.is_some() {
+            enabled |= erhu_protocol::NATIVE_STATUS;
+        }
+        let mut payload = enabled.to_be_bytes().to_vec();
+        payload.extend_from_slice(registration.id.as_bytes());
+        stream::send(&mut send, Kind::ReadyWithCapabilities, &payload).await?;
+    } else {
+        stream::send(&mut send, Kind::Ready, registration.id.as_bytes()).await?;
+    }
 
     let outcome = {
         // Keep the writer alive across a graceful detach. Cancelling a partial
         // frame and then writing Exit would corrupt the stream.
-        let ime = (kind == Kind::AttachWithInputMethod).then_some(input_methods);
+        let ime = (mask & erhu_protocol::SPC_IME != 0).then_some(input_methods);
         let (replies, receive_replies) = mpsc::channel(1);
         let outbound = send_output(&mut send, &pty, ime, receive_replies);
         tokio::pin!(outbound);
         async {
             tokio::select! {
+                status = async {
+                    if let Some(native) = native { native.run().await } else { std::future::pending().await }
+                } => status.and_then(|()| anyhow::bail!("status channel closed")),
                 error = connection.closed() => Err(error.into()),
                 inbound = receive_input(&mut recv, &pty, &registration, &replies) => {
                     inbound?;

@@ -10,9 +10,7 @@ use tokio::net::UnixListener;
 
 pub fn directory() -> Result<PathBuf> {
     let uid = geteuid().as_raw();
-    let mut hash = DefaultHasher::new();
-    std::env::var_os("ZELLIJ_SOCKET_DIR").hash(&mut hash);
-    let path = std::env::temp_dir().join(format!("erhu-{uid}-{:x}", hash.finish()));
+    let path = erhu_protocol::native_status::runtime_directory(uid);
     match DirBuilder::new().mode(0o700).create(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}

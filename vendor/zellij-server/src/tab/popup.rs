@@ -541,7 +541,6 @@ impl Tab {
             .find(|popup| popup.plugin_id() == Some(plugin_id))
             .map(|popup| popup.behavior)
     }
-    #[cfg(test)]
     pub fn has_popup_for_client(&self, client_id: ClientId) -> bool {
         self.popups
             .get(&client_id)

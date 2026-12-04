@@ -228,6 +228,9 @@ impl<'a> PaneContentsAndUi<'a> {
         Ok(())
     }
     pub fn render_pane_contents_for_client(&mut self, client_id: ClientId) -> Result<()> {
+        if self.output.erhu_reserved_bars.get(&client_id) == Some(&self.pane.pid()) {
+            return Ok(());
+        }
         let err_context = || format!("failed to render pane contents for client {client_id}");
 
         let rendered = self

@@ -43,6 +43,7 @@ use crate::SharedKeybinds;
 mod attention;
 mod event_subscribers;
 mod hidden_bars;
+mod erhu_status;
 mod live_view;
 mod mirror;
 mod popups;
@@ -706,6 +707,7 @@ pub enum ScreenInstruction {
     ClearPaneFrameColorOverride(Vec<PaneId>),
     SetTabBellFlash(usize, bool), // tab_id, is_flashing
     HostTerminalFocusChanged(ClientId, bool),
+    ErhuStatus(ClientId, u64, erhu_status::Request),
     SetClientHostTerminalEnv(ClientId, BTreeMap<String, String>),
     ForwardDesktopNotifications {
         pane_id: u32,
@@ -1473,7 +1475,7 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::HostTerminalFocusChanged(..) => {
                 ScreenContext::HostTerminalFocusChanged
             },
-            ScreenInstruction::SetClientHostTerminalEnv(..) => {
+            ScreenInstruction::ErhuStatus(..) | ScreenInstruction::SetClientHostTerminalEnv(..) => {
                 ScreenContext::SetClientHostTerminalEnv
             },
             ScreenInstruction::ForwardDesktopNotifications { .. } => {
@@ -2226,6 +2228,7 @@ pub(crate) struct Screen {
     hidden_plugins: HashSet<u32>,
     client_notification_protocols: HashMap<ClientId, NotificationProtocol>,
     host_notification_protocol: HostNotificationProtocol,
+    erhu_status_clients: HashMap<ClientId, erhu_status::Binding>,
     client_host_terminal_env: HashMap<ClientId, BTreeMap<String, String>>,
     last_forwarded_osc7: HashMap<ClientId, Option<String>>,
     pub attention: crate::attention::AttentionTracker,
@@ -2603,6 +2606,7 @@ impl Screen {
             hidden_plugins: HashSet::new(),
             client_notification_protocols: HashMap::new(),
             host_notification_protocol: HostNotificationProtocol::default(),
+            erhu_status_clients: HashMap::new(),
             client_host_terminal_env: HashMap::new(),
             last_forwarded_osc7: HashMap::new(),
             attention: crate::attention::AttentionTracker::default(),
@@ -5918,6 +5922,7 @@ impl Screen {
                 self.structured_render_clients.clone(),
             );
 
+            self.update_erhu_views(&mut output);
             output.collect_ansi_pane_contents =
                 self.pane_render_subscribers.values().any(|s| s.ansi);
 
@@ -7079,6 +7084,7 @@ impl Screen {
         self.last_forwarded_osc7.remove(&client_id);
         self.client_host_focused.remove(&client_id);
         self.client_notification_protocols.remove(&client_id);
+        self.erhu_status_clients.remove(&client_id);
         self.client_host_terminal_env.remove(&client_id);
         self.revert_fit_disabled_without_reference_client()
             .with_context(err_context)?;
@@ -13352,7 +13358,9 @@ pub(crate) fn screen_thread_main(
                 _completion_tx, // the action ends here, dropping this will release anything
                                 // waiting for it
             ) => {
-                screen.handle_mouse_event(event, client_id);
+                if !screen.erhu_reserved_bar(client_id).is_some_and(|(_, row)| row as isize == event.position.line()) {
+                    screen.handle_mouse_event(event, client_id);
+                }
             },
             ScreenInstruction::Copy(
                 client_id,
@@ -13558,7 +13566,11 @@ pub(crate) fn screen_thread_main(
             ScreenInstruction::HostTerminalFocusChanged(client_id, focused) => {
                 screen.host_terminal_focus_changed(client_id, focused);
             },
+            ScreenInstruction::ErhuStatus(id, generation, request) => {
+                screen.handle_erhu_status(id, generation, request);
+            },
             ScreenInstruction::SetClientHostTerminalEnv(client_id, host_terminal_env) => {
+                screen.register_erhu_status(client_id, &host_terminal_env);
                 screen.set_client_host_terminal_env(client_id, host_terminal_env);
             },
             ScreenInstruction::ForwardDesktopNotifications {

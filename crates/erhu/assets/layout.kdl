@@ -3,6 +3,7 @@ layout {
         children
         pane size=1 borderless=true {
             plugin location="zellij:zjstatus" {
+                erhu_native_status "1"
                 format_left   "{tabs}"
                 format_right  "{mode}{session}"
                 session_format "#[fg=#89b4fa,bg=#363a4f] {name} "

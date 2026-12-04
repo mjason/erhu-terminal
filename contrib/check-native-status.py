@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Linux mixed-client QUIC smoke test. Requires aioquic, pyte and openssl."""
+import asyncio
+import contextlib
+import json
+import os
+import re
+from pathlib import Path
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+
+from aioquic.asyncio import connect
+from aioquic.quic.configuration import QuicConfiguration
+import pyte
+
+
+class TestScreen(pyte.Screen):
+    def report_device_status(self, mode, **kwargs):
+        if not kwargs.get("private"):
+            super().report_device_status(mode)
+
+
+def frame(writer, kind, payload):
+    writer.write(struct.pack(">BI", kind, len(payload)) + payload)
+
+
+async def receive(reader):
+    kind, length = struct.unpack(">BI", await reader.readexactly(5))
+    assert length <= 16384
+    return kind, await reader.readexactly(length)
+
+
+@contextlib.asynccontextmanager
+async def attach(root, port, token, mask, cols, rows, session="main", accepted=None):
+    cfg = QuicConfiguration(is_client=True, alpn_protocols=["erhu/2"])
+    cfg.load_verify_locations(str(root / "cert.pem"))
+    incoming = asyncio.Queue()
+    async with connect("127.0.0.1", port, configuration=cfg,
+                       stream_handler=lambda r, w: incoming.put_nowait((r, w))) as client:
+        terminal, writer = await client.create_stream()
+        body = token + struct.pack(">HH", cols, rows) + session.encode()
+        if mask is None:
+            frame(writer, 1, body)
+        else:
+            frame(writer, 27, struct.pack(">I", mask) + body)
+        kind, reply = await receive(terminal)
+        if mask is None:
+            assert kind == 2, (kind, reply)
+        else:
+            assert kind == 28 and int.from_bytes(reply[:4], "big") == (mask & 3 if accepted is None else accepted), (kind, reply)
+        screen = TestScreen(cols, rows)
+        vt = pyte.ByteStream(screen)
+
+        async def draw():
+            while True:
+                kind, payload = await receive(terminal)
+                if kind == 4:
+                    vt.feed(payload)
+
+        task = asyncio.create_task(draw())
+        try:
+            yield screen, writer, incoming
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def until(predicate):
+    async with asyncio.timeout(8):
+        while not predicate():
+            await asyncio.sleep(0.05)
+
+
+async def check(binary, env, root, port, token):
+    async with attach(root, port, token, None, 100, 24) as (legacy, _, _):
+        await until(lambda: "SPC" in legacy.display[-1])
+        async with attach(root, port, token, 0x80000003, 120, 32) as (native, keys, streams):
+            reader, control = await streams.get()
+            async def next_view(predicate):
+                while True:
+                    kind, data = await receive(reader)
+                    assert kind == 29, (kind, data)
+                    view = json.loads(data)
+                    if predicate(view):
+                        return view
+            first = await next_view(lambda v: v["barRow"] == 23)
+            assert first["session"] == "main" and len(first["tabs"]) == 1
+            frame(keys, 3, b"echo ERHU_NATIVE_LIVE; stty size\r")
+            await until(lambda: any(re.fullmatch(r"\s*\d+ 100\s*", line) for line in native.display)
+                        and not native.display[23].strip())
+            assert "SPC" in legacy.display[23]
+            subprocess.run([binary, "-s", "main", "action", "new-tab", "--name", "logs"],
+                           env=env, check=True, timeout=10, capture_output=True)
+            view = await next_view(lambda v: len(v["tabs"]) == 2)
+            target = next(t for t in view["tabs"] if t["id"] != view["activeTabId"])
+            epoch = int(view["epoch"])
+            # Produce bounded PTY traffic while the control stream switches tabs.
+            frame(keys, 3, b"i=0; while [ $i -lt 30 ]; do echo STATUS_OUTPUT_$i; i=$((i+1)); sleep .05; done\r")
+            await until(lambda: any(line.strip() == "STATUS_OUTPUT_0" for line in native.display))
+            frame(control, 30, struct.pack(">IQQ", 42, epoch, int(target["id"])))
+            selected = acknowledged = False
+            while not (selected and acknowledged):
+                kind, body = await receive(reader)
+                message = json.loads(body)
+                if kind == 31:
+                    assert message == {"requestId": 42, "status": "ok"}
+                    acknowledged = True
+                elif kind == 29:
+                    selected = message["activeTabId"] == target["id"]
+            for request_id, generation, tab_id, expected in (
+                (43, epoch - 1, 0, "stale_session"),
+                (44, epoch, 2**64 - 1, "tab_not_found"),
+            ):
+                frame(control, 30, struct.pack(">IQQ", request_id, generation, tab_id))
+                while True:
+                    kind, body = await receive(reader)
+                    if kind == 31:
+                        assert json.loads(body) == {"requestId": request_id, "status": expected}
+                        break
+            assert "SPC" in legacy.display[23]
+            # Follow the same SPC session picker as a real client.
+            subprocess.run([binary, "attach", "--create-background", "status-other"],
+                           env=env, check=True, timeout=10, capture_output=True)
+            await until(lambda: any('name "status-other"' in path.read_text()
+                                    for path in (root / "cache").rglob("session-metadata.kdl")))
+            frame(keys, 3, b"\x04")
+            await until(lambda: any("Commands" in line for line in native.display))
+            await next_view(lambda v: v["barRow"] is None)
+            frame(keys, 3, b"e")
+            frame(keys, 3, b"s")
+            def choice():
+                return re.search(r"\b([1-9])\s+status-other\b", "\n".join(native.display))
+            await until(choice)
+            frame(keys, 3, choice()[1].encode())
+            switched = await next_view(lambda v: v["session"] == "status-other" and v["barRow"] is not None)
+            assert int(switched["epoch"]) > epoch
+            frame(control, 30, struct.pack(">IQQ", 45, epoch, int(switched["activeTabId"])))
+            while True:
+                kind, body = await receive(reader)
+                if kind == 31:
+                    assert json.loads(body) == {"requestId": 45, "status": "stale_session"}
+                    break
+            assert "main" in legacy.display[23]
+            control.write_eof()
+            await until(lambda: reader.at_eof())
+            assert "SPC" in legacy.display[23]
+            print("SPC popup, session switch and cross-session stale selection passed.")
+            print("Mixed 100×24 / 120×32, reserved row, tab selection and stale requests passed.")
+
+
+    layout = root / "bare.kdl"
+    layout.write_text("layout { pane; }")
+    subprocess.run([binary, "--layout", str(layout), "attach", "--create-background", "bare"],
+                   env=env, check=True, timeout=10, capture_output=True)
+    async with attach(root, port, token, 3, 100, 24, session="bare", accepted=2) as (screen, keys, streams):
+        frame(keys, 3, b"echo ERHU_BARE_OK\r")
+        await until(lambda: any(line.strip() == "ERHU_BARE_OK" for line in screen.display))
+        assert streams.empty()
+        print("Custom layout kept terminal and IME, without opening a status stream.")
+
+
+async def main(binary, root):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ZELLIJ") and k != "TMUX"}
+    env.update(ZELLIJ_SOCKET_DIR=str(root / "socket"), XDG_CACHE_HOME=str(root / "cache"),
+               XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"),
+               TERM="xterm-256color", SHELL="/bin/sh")
+    token = os.urandom(32)
+    (root / "token").write_text(token.hex())
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-keyout", "key.pem", "-out", "cert.pem"], cwd=root, check=True, capture_output=True)
+    server = await asyncio.create_subprocess_exec(binary, "service", "--listen", "127.0.0.1:0",
+                 "--cert", "cert.pem", "--key", "key.pem", "--token-file", "token", cwd=root,
+                 env=env, stderr=asyncio.subprocess.PIPE)
+    try:
+        async with asyncio.timeout(75):
+            line = await server.stderr.readline()
+            assert b"erhu service listening" in line, line
+            await check(binary, env, root, int(line.split(b":")[-1]), token)
+    finally:
+        server.terminate()
+        await server.wait()
+        # The Zellij server daemonizes. Restrict cleanup to our private socket directory.
+        for path in (root / "socket").rglob("*"):
+            if path.is_socket() and len(path.name) == 12:
+                with socket.socket(socket.AF_UNIX) as peer:
+                    peer.connect(str(path))
+                    pid, _, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                    os.kill(pid, signal.SIGTERM)
+        await asyncio.sleep(.2)
+
+
+if __name__ == "__main__":
+    binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/erhu").resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="erhu-status-") as tmp:
+        asyncio.run(main(binary, Path(tmp)))

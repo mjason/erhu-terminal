@@ -6,7 +6,7 @@
 
 使用 QUIC 可靠字节流，默认 UDP 端口为 `28473`，TLS ALPN 为区分大小写的 ASCII `erhu/2`。客户端按连接使用的 DNS 名或 IP 校验证书 SAN，并验证可信 CA。应用认证使用 32 字节令牌。CLI 的令牌文件为 64 个十六进制字符，去除首尾空白后解码为原始字节。
 
-完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach` 或 `AttachWithInputMethod` 连接终端，用 `ListSessions` 查询会话，或用 `ClipboardUpload` / `ClipboardFileUpload` 上传剪贴板内容。附加终端后，服务端可在同一连接上主动打开额外的双向流，每条处理一个文件操作或一次网页预览。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
+完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach`、`AttachWithInputMethod` 或 `AttachWithCapabilities` 连接终端，用 `ListSessions` 查询会话，或用 `ClipboardUpload` / `ClipboardFileUpload` 上传剪贴板内容。附加终端后，服务端可在同一连接上主动打开额外的双向流，用于文件操作、网页预览或已协商的原生状态栏。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
 
 所有流使用相同帧头，其后紧跟 payload。
 
@@ -34,6 +34,8 @@
 | 12 | `InputMethod` | 服务端 → 客户端 | 1 字节操作码，接 32 字节 ASCII 十六进制作用域 ID |
 | 13 | `Takeover` | 客户端 → 服务端 | 大端 UInt32 请求 ID，接大端 UInt16 列数和行数 |
 | 14 | `TakeoverResult` | 服务端 → 客户端 | 大端 UInt32 请求 ID、UInt8 状态、大端 UInt16 分离数量、可选 UTF-8 错误文字 |
+| 27 | `AttachWithCapabilities` | 客户端 → 服务端 | 大端 UInt32 请求能力位，后接 Attach payload |
+| 28 | `ReadyWithCapabilities` | 服务端 → 客户端 | 大端 UInt32 已启用能力位，后接 Ready payload |
 
 `Attach` 中会话名从偏移 36 开始。会话名可为零字节，代表默认会话 `main`。空会话名后可直接追加 `00` 和客户端名。非空会话名和可选客户端名各为 1～64 个 ASCII 字母、数字、连字符或下划线，首字符为字母或数字。无客户端名时省略整个后缀。客户端名在同一服务的在线连接中唯一。服务端未收到名字时分配 `client-N`。窗口维度各为 1～1000 个字符格。
 
@@ -55,9 +57,11 @@ Detach  06 00 00 00 00
 Exit    07 00 00 00 04 00 00 00 00
 ```
 
+原生状态栏的握手、专用状态流（29～31）、混合连接尺寸及 Swift 接入见[原生状态栏协议](native-status.md)。
+
 ## SPC 输入法协商
 
-客户端发 `AttachWithInputMethod`（ID 11）启用功能。服务端只向打开 SPC 的那条终端流发送 `InputMethod`。普通 `Attach` 继续使用原有行为。
+客户端发 `AttachWithInputMethod`（ID 11）或用 27 协商能力位 `0x02` 启用功能。服务端只向打开 SPC 的那条终端流发送 `InputMethod`。普通 `Attach` 继续使用原有行为。
 
 | 操作码 | 动作 |
 | --- | --- |
@@ -74,7 +78,7 @@ Swift 客户端在主线程处理该帧，只对当前拥有键盘焦点的终�
 
 桌面端点击接管时，在当前已收到 `Ready` 的终端流上发送 `Takeover`（ID 13）。会话由服务端根据发起方当前实际附加的会话确定，包含通过 SPC 切换后的会话。payload 先放一个客户端生成的 4 字节大端请求 ID，再放与 `Resize` 同样的 4 字节窗口尺寸。客户端可用请求 ID 将回复对应到本次点击。
 
-服务端让同一会话中其他经 Erhu QUIC 附加的客户端分离，等待桥接进程退出，再向当前终端应用请求尺寸并通知 Zellij。会话和窗格中的程序继续运行。被分离客户端收到 QUIC 应用关闭码 `0x4552`，可提示“会话已被另一台设备接管”，并等待用户主动重连。
+刚收到 Ready 就接管时，服务端最多等待 10 秒，让附加进程报告实际会话。服务端让同一会话中其他经 Erhu QUIC 附加的客户端分离，等待桥接进程退出，再向当前终端应用请求尺寸并通知 Zellij。会话和窗格中的程序继续运行。被分离客户端收到 QUIC 应用关闭码 `0x4552`，可提示“会话已被另一台设备接管”，并等待用户主动重连。
 
 `TakeoverResult`（ID 14）状态 `00` 表示成功，附带已分离客户端数量，payload 恰好 7 字节。状态 `01` 带 UTF-8 错误文字，分离数量置零。失败也可能发生在部分客户端已经分离之后。接管期间可能收到普通 `Output`。客户端继续把 `Output` 交给终端渲染器，收到结果时保留当前缓冲区。Zellij 在标签页尺寸变化时自行重绘。重连或新附加的客户端仍可重新参与尺寸计算。
 
@@ -107,7 +111,7 @@ TakeoverResult  0e 00 00 00 07  00 00 00 2a 00 00 01
 
 ## 服务端发起的操作流
 
-每条操作流的第一帧都是 `Offer`。服务端通过窗格命令所在的会话和 `--to` 解析交付目标。客户端在同一条终端流中切换会话时，后续文件命令按切换后的会话投递。一个会话只有一个远端连接时可以省略目标。多个远端连接时，命令会要求显式指定客户端。提供给客户端的仅是操作和基础文件名。
+每条文件操作流的第一帧都是 `Offer`。服务端通过窗格命令所在的会话和 `--to` 解析交付目标。客户端在同一条终端流中切换会话时，后续文件命令按切换后的会话投递。一个会话只有一个远端连接时可以省略目标。多个远端连接时，命令会要求显式指定客户端。提供给客户端的仅是操作和基础文件名。
 
 | ID | 消息 | payload |
 | --- | --- | --- |

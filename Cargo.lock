@@ -890,6 +890,9 @@ dependencies = [
 [[package]]
 name = "erhu-protocol"
 version = "0.1.3"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "erhu-quic"
@@ -4134,6 +4137,7 @@ dependencies = [
  "close_fds",
  "crossbeam",
  "daemonix",
+ "erhu-protocol",
  "flate2",
  "highway",
  "interprocess",

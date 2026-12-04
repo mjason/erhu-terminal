@@ -1,6 +1,7 @@
 mod client;
 pub mod files;
 pub mod input_method;
+mod native_status;
 mod server;
 pub mod session_status;
 mod sessions;

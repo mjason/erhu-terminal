@@ -432,6 +432,9 @@ enum BufferedTabInstruction {
 }
 
 pub(crate) struct Tab {
+    // Zellij can recycle its largest tab ID after closing it. A delayed native
+    // click must never select the new occupant of that slot.
+    pub(crate) erhu_status_id: u64,
     pub id: usize,
     pub position: usize,
     pub name: String,
@@ -1324,7 +1327,9 @@ impl Tab {
         };
         let swap_layouts = SwapLayouts::new(swap_layouts, display_area.clone());
 
+        static NEXT_STATUS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Tab {
+            erhu_status_id: NEXT_STATUS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             id,
             position,
             tiled_panes,
@@ -7144,6 +7149,25 @@ impl Tab {
             })
             .map(|(pane_id, _)| *pane_id)
             .collect()
+    }
+    pub(crate) fn erhu_status_bar(&self, client: ClientId) -> Option<(PaneId, usize)> {
+        if self.has_popup_for_client(client) || self.are_floating_panes_visible() {
+            return None;
+        }
+        let area = *self.display_area.borrow();
+        self.tiled_panes.get_panes().find_map(|(id, pane)| {
+            let geom = pane.current_geom();
+            (matches!(id, PaneId::Plugin(_)) && pane.borderless()
+                && geom.x == 0 && geom.cols.as_usize() == area.cols
+                && geom.rows.as_usize() == 1 && geom.y + 1 == area.rows
+                && !self.tiled_panes.panes_to_hide_contains(*id)
+                && !self.tiled_panes.pane_is_collapsed(id)
+                && !self.tiled_panes.pane_is_hidden_bar(id)
+                && matches!(pane.invoked_with(), Some(Run::Plugin(RunPluginOrAlias::RunPlugin(plugin)))
+                    if plugin.configuration.inner().get("erhu_native_status").is_some_and(|v| v == "1")
+                        && plugin.location.display() == "zellij:zjstatus"))
+                .then_some((*id, geom.y))
+        })
     }
     pub fn bar_names_of_pane(&self, pane_id: PaneId) -> Option<Vec<String>> {
         if !self.bar_pane_ids().contains(&pane_id) {

@@ -1,5 +1,6 @@
 //! Wire framing shared by the CLI and daemon. See README.md for the Swift client contract.
 
+pub mod native_status;
 use std::io;
 
 pub const ALPN: &[u8] = b"erhu/2";
@@ -9,6 +10,39 @@ pub const HEADER_LEN: usize = 5;
 pub const MAIN_SESSION: &str = "main";
 pub const INPUT_METHOD_SCOPE_LEN: usize = 32;
 pub const INPUT_METHOD_MARKER: &str = "\x1b]8;;erhu-ime:";
+pub const NATIVE_STATUS: u32 = 1;
+pub const SPC_IME: u32 = 2;
+
+pub fn decode_capabilities(bytes: &[u8]) -> io::Result<(u32, &[u8])> {
+    let (mask, body) = bytes
+        .split_first_chunk::<4>()
+        .ok_or_else(|| invalid("missing capability mask"))?;
+    Ok((u32::from_be_bytes(*mask), body))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SelectTab {
+    pub request_id: u32,
+    pub epoch: u64,
+    pub tab_id: u64,
+}
+
+impl SelectTab {
+    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let (id, tail) = bytes
+            .split_first_chunk::<4>()
+            .ok_or_else(|| invalid("missing request ID"))?;
+        let (epoch, tab) = tail
+            .split_first_chunk::<8>()
+            .ok_or_else(|| invalid("missing epoch"))?;
+        Ok(Self {
+            request_id: u32::from_be_bytes(*id),
+            epoch: u64::from_be_bytes(*epoch),
+            tab_id: u64::from_be_bytes(tab.try_into().map_err(|_| invalid("invalid tab ID"))?),
+        })
+    }
+}
+
 pub const TAKEN_OVER: u32 = 0x4552;
 
 #[repr(u8)]
@@ -30,6 +64,11 @@ pub enum Kind {
     TakeoverResult = 14,
     ClipboardUpload = 25,
     ClipboardFileUpload = 26,
+    AttachWithCapabilities = 27,
+    ReadyWithCapabilities = 28,
+    StatusSnapshot = 29,
+    SelectTab = 30,
+    StatusResult = 31,
 }
 
 impl TryFrom<u8> for Kind {
@@ -53,6 +92,11 @@ impl TryFrom<u8> for Kind {
             14 => Ok(Self::TakeoverResult),
             25 => Ok(Self::ClipboardUpload),
             26 => Ok(Self::ClipboardFileUpload),
+            27 => Ok(Self::AttachWithCapabilities),
+            28 => Ok(Self::ReadyWithCapabilities),
+            29 => Ok(Self::StatusSnapshot),
+            30 => Ok(Self::SelectTab),
+            31 => Ok(Self::StatusResult),
             _ => Err(invalid("unknown frame type")),
         }
     }
@@ -275,6 +319,30 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_status_wire_vectors() {
+        let request = [0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3];
+        assert_eq!(
+            header(Kind::SelectTab, request.len()).unwrap(),
+            [30, 0, 0, 0, 20]
+        );
+        assert_eq!(
+            SelectTab::decode(&request).unwrap(),
+            SelectTab {
+                request_id: 42,
+                epoch: 1,
+                tab_id: 3
+            }
+        );
+        assert!(SelectTab::decode(&request[1..]).is_err());
+        assert!(SelectTab::decode(&[0; 21]).is_err());
+        assert!(decode_capabilities(&[0; 3]).is_err());
+        assert_eq!(
+            decode_capabilities(&[0, 0, 0, 3, 42]).unwrap(),
+            (NATIVE_STATUS | SPC_IME, &[42][..])
+        );
+    }
 
     #[test]
     fn attach_preserves_wire_order() {

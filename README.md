@@ -150,7 +150,7 @@ erhu connect server.example.com work --name macbook --ca ca.pem \
 
 ## Swift 原生客户端接入
 
-Swift 客户端使用 Network.framework 和 SwiftTerm，通过同一连接接收终端和文件操作。接入见 [远程协议 erhu/2](docs/remote-protocol.md)。持续输出时的输入发送、ANSI 解析、绘制调度和验收见 [客户端低延迟接入](docs/remote-protocol.md#持续输出时的交互延迟)。
+Swift 客户端使用 Network.framework 和 SwiftTerm，通过同一连接接收终端和文件操作。支持原生底栏的客户端可独立协商标签快照和点击切换，混连布局及测试向量见[原生状态栏协议](docs/native-status.md)。接入见 [远程协议 erhu/2](docs/remote-protocol.md)。持续输出时的输入发送、ANSI 解析、绘制调度和验收见 [客户端低延迟接入](docs/remote-protocol.md#持续输出时的交互延迟)。
 
 ## 版本更新
 

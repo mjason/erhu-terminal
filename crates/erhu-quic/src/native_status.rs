@@ -1,0 +1,215 @@
+use std::collections::HashSet;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use erhu_protocol::native_status::{LocalCommand, LocalEvent, View};
+use erhu_protocol::{Kind, MAX_PAYLOAD, SelectTab};
+use quinn::{Connection, RecvStream, SendStream};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::{
+    UnixListener, UnixStream,
+    unix::{OwnedReadHalf, OwnedWriteHalf},
+};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+use crate::stream;
+
+struct Source {
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    writer: OwnedWriteHalf,
+}
+
+impl Source {
+    fn new(socket: UnixStream) -> Self {
+        let (read, writer) = socket.into_split();
+        Self {
+            lines: BufReader::new(read).lines(),
+            writer,
+        }
+    }
+
+    async fn command(&mut self, command: LocalCommand) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&command)?;
+        bytes.push(b'\n');
+        self.writer.write_all(&bytes).await?;
+        Ok(())
+    }
+}
+
+pub(crate) struct Channel {
+    listener: UnixListener,
+    source: Source,
+    first: View,
+    send: SendStream,
+    recv: RecvStream,
+}
+
+impl Channel {
+    pub async fn negotiate(listener: UnixListener, connection: &Connection) -> Result<Self> {
+        timeout(Duration::from_secs(6), async {
+            let (socket, _) = listener.accept().await?;
+            let mut source = Source::new(socket);
+            loop {
+                let line = source
+                    .lines
+                    .next_line()
+                    .await?
+                    .context("status source closed")?;
+                if let LocalEvent::View(first) = serde_json::from_str(&line)? {
+                    ensure!(
+                        first.bar_row.is_some(),
+                        "current layout uses the embedded bar"
+                    );
+                    let (send, recv) = connection.open_bi().await?;
+                    stream::prioritize_interactive(&send)?;
+                    source.command(LocalCommand::Enable).await?;
+                    return Ok(Self {
+                        listener,
+                        source,
+                        first,
+                        send,
+                        recv,
+                    });
+                }
+            }
+        })
+        .await?
+    }
+
+    pub async fn run(self) -> Result<()> {
+        let Self {
+            listener,
+            source,
+            first,
+            mut send,
+            mut recv,
+        } = self;
+        let (requests, input) = mpsc::channel(8);
+        tokio::select! {
+            result = read_requests(&mut recv, requests) => result,
+            result = relay(listener, source, first, &mut send, input) => result,
+        }
+    }
+}
+
+// A partial QUIC frame must survive unrelated layout and source changes.
+async fn read_requests(recv: &mut RecvStream, requests: mpsc::Sender<SelectTab>) -> Result<()> {
+    let mut buffer = [0; MAX_PAYLOAD];
+    loop {
+        let (kind, body) = stream::receive(recv, &mut buffer).await?;
+        ensure!(kind == Kind::SelectTab, "unexpected status command");
+        requests.send(SelectTab::decode(body)?).await?;
+    }
+}
+
+async fn relay(
+    listener: UnixListener,
+    source: Source,
+    first: View,
+    send: &mut SendStream,
+    mut input: mpsc::Receiver<SelectTab>,
+) -> Result<()> {
+    let mut source = Some(source);
+    let mut epoch = 1u64;
+    let mut revision = 1u64;
+    let mut pending = HashSet::new();
+    send_view(send, epoch, revision, &first).await?;
+    loop {
+        tokio::select! {
+            next = listener.accept() => {
+                let (socket, _) = next?;
+                for id in pending.drain() { result(send, id, "stale_session").await?; }
+                epoch += 1;
+                revision = 0;
+                let mut next = Source::new(socket);
+                if next.command(LocalCommand::Enable).await.is_ok() {
+                    source = Some(next);
+                } else {
+                    source = None;
+                    revision += 1;
+                    send_parts(send, epoch, revision, "", None, None, &[]).await?;
+                }
+            }
+            line = async {source.as_mut().unwrap().lines.next_line().await}, if source.is_some() => {
+                let Ok(Some(line)) = line else {
+                    source = None;
+                    for id in pending.drain() { result(send, id, "stale_session").await?; }
+                    // Remove the previous overlay while Zellij is between sessions.
+                    revision += 1;
+                    send_parts(send, epoch, revision, "", None, None, &[]).await?;
+                    continue;
+                };
+                match serde_json::from_str(&line)? {
+                    LocalEvent::View(view) => {
+                        revision += 1;
+                        send_view(send, epoch, revision, &view).await?;
+                    }
+                    LocalEvent::Result {id, status} if pending.remove(&id) => result(send, id, &status).await?,
+                    LocalEvent::Result {..} => {}
+                }
+            }
+            Some(req) = input.recv() => {
+                if let Some(src) = source.as_mut().filter(|_| req.epoch == epoch && revision > 0) {
+                    ensure!(pending.len() < 16 && pending.insert(req.request_id), "too many or duplicate pending status requests");
+                    if src.command(LocalCommand::Select {id: req.request_id, tab: req.tab_id}).await.is_err() {
+                        pending.remove(&req.request_id);
+                        result(send, req.request_id, "stale_session").await?;
+                    }
+                } else {
+                    result(send, req.request_id, "stale_session").await?;
+                }
+            }
+        }
+    }
+}
+
+async fn result(send: &mut SendStream, id: u32, status: &str) -> Result<()> {
+    let bytes = serde_json::to_vec(&json!({"requestId":id, "status":status}))?;
+    stream::send(send, Kind::StatusResult, &bytes).await
+}
+
+async fn send_view(send: &mut SendStream, epoch: u64, revision: u64, view: &View) -> Result<()> {
+    send_parts(
+        send,
+        epoch,
+        revision,
+        &view.session,
+        Some(view.active_tab_id),
+        view.bar_row,
+        &view.tabs,
+    )
+    .await
+}
+
+async fn send_parts(
+    send: &mut SendStream,
+    epoch: u64,
+    revision: u64,
+    session: &str,
+    active: Option<u64>,
+    row: Option<usize>,
+    tabs: &[erhu_protocol::native_status::Tab],
+) -> Result<()> {
+    // Eight 256-scalar titles fit even if every scalar needs a six-byte JSON escape.
+    let parts = tabs.len().div_ceil(8).max(1);
+    for part in 0..parts {
+        let tabs: Vec<_> = tabs
+            .iter()
+            .skip(part * 8)
+            .take(8)
+            .map(|t| {
+                json!({
+                    "id":t.id.to_string(), "title": t.title.chars().take(256).collect::<String>()
+                })
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&json!({
+            "epoch":epoch.to_string(), "revision":revision.to_string(), "session":session.chars().take(256).collect::<String>(),
+            "activeTabId":active.map(|id| id.to_string()), "barRow":row, "tabs":tabs, "part":part, "parts":parts
+        }))?;
+        stream::send(send, Kind::StatusSnapshot, &bytes).await?;
+    }
+    Ok(())
+}

@@ -290,3 +290,6 @@ features = [
     "Win32_System_Threading",
 ]
 default-features = false
+
+[dependencies.erhu-protocol]
+path = "../../crates/erhu-protocol"

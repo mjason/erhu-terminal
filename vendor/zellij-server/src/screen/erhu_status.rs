@@ -1,0 +1,228 @@
+// Per-attach channel between the QUIC bridge and the screen thread.
+// Only the worker touches sockets. Slow clients retain one pending view.
+use super::*;
+use erhu_protocol::native_status::{self, LocalCommand, LocalEvent, View};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, watch};
+
+#[derive(Debug, Clone)]
+pub enum Request {
+    Enable,
+    Select(u32, u64),
+    Closed,
+}
+
+pub(super) struct Binding {
+    generation: u64,
+    enabled: bool,
+    views: watch::Sender<Option<View>>,
+    results: mpsc::Sender<LocalEvent>,
+    last_bar: Option<(PaneId, usize)>,
+}
+
+impl Screen {
+    pub(super) fn register_erhu_status(&mut self, id: ClientId, env: &BTreeMap<String, String>) {
+        if env.get("TERM_PROGRAM").map(String::as_str) != Some(native_status::PROGRAM) {
+            return;
+        }
+        let Some(name) = env.get("TERM_PROGRAM_VERSION") else {
+            return;
+        };
+        if !name.strip_prefix("c-").is_some_and(|v| {
+            !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_alphanumeric())
+        }) {
+            return;
+        }
+        let path = native_status::runtime_directory(unsafe { libc::geteuid() })
+            .join(name)
+            .join("native");
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (views, mut rx) = watch::channel(None);
+        let (results, mut replies) = mpsc::channel(16);
+        let senders = self.bus.senders.clone();
+        let dispatch =
+            move |req| senders.send_to_screen(ScreenInstruction::ErhuStatus(id, generation, req));
+        crate::global_async_runtime::get_tokio_runtime().spawn(async move {
+            let run = async {
+                let socket = tokio::net::UnixStream::connect(path).await?;
+                let (read, mut write) = socket.into_split();
+                let mut lines = BufReader::new(read).lines();
+                loop {
+                    let event = tokio::select! {
+                        changed = rx.changed() => {
+                            if changed.is_err() { break }
+                            let Some(view) = rx.borrow_and_update().clone() else {continue};
+                            LocalEvent::View(view)
+                        }
+                        reply = replies.recv() => {
+                            let Some(reply) = reply else {break};
+                            reply
+                        }
+                        line = lines.next_line() => {
+                            let Some(line) = line? else {break};
+                            dispatch(match serde_json::from_str(&line)? {
+                                LocalCommand::Enable => Request::Enable,
+                                LocalCommand::Select { id, tab } => Request::Select(id, tab),
+                            })?;
+                            continue;
+                        }
+                    };
+                    let mut bytes = serde_json::to_vec(&event)?;
+                    bytes.push(b'\n');
+                    write.write_all(&bytes).await?;
+                }
+                Ok(())
+            };
+            let _: anyhow::Result<()> = run.await;
+            let _ = dispatch(Request::Closed);
+        });
+        self.erhu_status_clients.insert(
+            id,
+            Binding {
+                generation,
+                enabled: false,
+                views,
+                results,
+                last_bar: None,
+            },
+        );
+    }
+
+    fn candidate_bar(&self, client: ClientId) -> Option<(PaneId, usize)> {
+        if self.session_is_mirrored {
+            return None;
+        }
+        self.tabs
+            .get(self.active_tab_ids.get(&client)?)?
+            .erhu_status_bar(client)
+    }
+
+    pub(super) fn erhu_reserved_bar(&self, client: ClientId) -> Option<(PaneId, usize)> {
+        self.erhu_status_clients
+            .get(&client)
+            .filter(|b| b.enabled)?;
+        self.candidate_bar(client)
+    }
+
+    pub(super) fn update_erhu_views(&mut self, output: &mut Output) {
+        for id in self.erhu_status_clients.keys().copied().collect::<Vec<_>>() {
+            let Some(&active) = self.active_tab_ids.get(&id) else {
+                continue;
+            };
+            let bar = self.candidate_bar(id);
+            let binding = self.erhu_status_clients.get_mut(&id).unwrap();
+            let reserved = if binding.enabled { bar } else { None };
+            if reserved != binding.last_bar {
+                if let Some((PaneId::Plugin(plugin), _)) = binding.last_bar {
+                    if let Some(tab) = self.tabs.get_mut(&active) {
+                        tab.mark_plugin_pane_for_full_render(plugin);
+                    }
+                }
+                if let Some((_, row)) = reserved {
+                    output.add_pre_vte_instruction_to_client(
+                        id,
+                        &format!("\x1b7\x1b[{};1H\x1b[0m\x1b[2K\x1b8", row + 1),
+                    );
+                }
+                binding.last_bar = reserved;
+            }
+            if let Some((pane, _)) = reserved {
+                output.erhu_reserved_bars.insert(id, pane);
+            }
+            let Some(active) = self.tabs.get(&active).map(|t| t.erhu_status_id) else {
+                continue;
+            };
+            let row = bar.map(|(_, row)| row);
+            binding.views.send_if_modified(|prev| {
+                if prev.as_ref().is_some_and(|v| {
+                    v.bar_row == row
+                        && v.session == self.session_name
+                        && v.active_tab_id == active
+                        && v.tabs.len() == self.tabs.len()
+                        && self.tabs.values().all(|t| {
+                            v.tabs.get(t.position).is_some_and(|entry| {
+                                entry.id == t.erhu_status_id && entry.title == t.name
+                            })
+                        })
+                }) {
+                    return false;
+                }
+                let mut tabs: Vec<_> = self.tabs.values().collect();
+                tabs.sort_by_key(|t| t.position);
+                *prev = Some(View {
+                    session: self.session_name.clone(),
+                    active_tab_id: active,
+                    bar_row: row,
+                    tabs: tabs
+                        .into_iter()
+                        .map(|t| native_status::Tab {
+                            id: t.erhu_status_id,
+                            title: t.name.clone(),
+                        })
+                        .collect(),
+                });
+                true
+            });
+        }
+    }
+
+    pub(super) fn handle_erhu_status(
+        &mut self,
+        client: ClientId,
+        generation: u64,
+        request: Request,
+    ) {
+        let Some(binding) = self
+            .erhu_status_clients
+            .get_mut(&client)
+            .filter(|b| b.generation == generation)
+        else {
+            return;
+        };
+        match request {
+            Request::Enable => binding.enabled = true,
+            Request::Closed => {
+                self.erhu_status_clients.remove(&client);
+                if let Some(tab) = self
+                    .active_tab_ids
+                    .get(&client)
+                    .and_then(|id| self.tabs.get_mut(id))
+                {
+                    tab.set_force_render();
+                }
+            }
+            Request::Select(id, tab) => {
+                let results = binding.results.clone();
+                let status = if self.erhu_reserved_bar(client).is_none() {
+                    "failed"
+                } else if let Some(pos) = self
+                    .tabs
+                    .values()
+                    .find(|t| t.erhu_status_id == tab)
+                    .map(|t| t.position)
+                {
+                    if self.switch_active_tab(pos, None, true, client).is_ok() {
+                        "ok"
+                    } else {
+                        "failed"
+                    }
+                } else {
+                    "tab_not_found"
+                };
+                if results
+                    .try_send(LocalEvent::Result {
+                        id,
+                        status: status.into(),
+                    })
+                    .is_err()
+                {
+                    self.handle_erhu_status(client, generation, Request::Closed);
+                    return;
+                }
+            }
+        }
+        let _ = self.render(None);
+    }
+}
