@@ -11,7 +11,7 @@ default-members = ["crates/erhu"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 publish = false
 license = "MIT"
@@ -36,3 +36,6 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[patch.crates-io]
+zellij-server = { path = "vendor/zellij-server" }
