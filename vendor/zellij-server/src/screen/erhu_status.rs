@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 use zellij_utils::attention::AttentionStatus;
+use zellij_utils::session_events::CliEvent;
 
 #[derive(Debug, Clone)]
 pub enum Request {
@@ -135,10 +136,39 @@ impl Screen {
             .collect()
     }
 
+    pub(super) fn update_erhu_process_name(&mut self, event: &CliEvent) {
+        let CliEvent::PaneCommandChanged {
+            pane_id, command, ..
+        } = event
+        else {
+            return;
+        };
+        let pane = PaneId::from(*pane_id);
+        let name = command
+            .first()
+            .and_then(|executable| executable.rsplit(['/', '\\']).next())
+            .map(|name| name.trim_start_matches('-'))
+            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control));
+        if let Some(name) = name {
+            self.erhu_process_names
+                .insert(pane, name.chars().take(64).collect());
+        } else {
+            self.erhu_process_names.remove(&pane);
+        }
+        if !self.erhu_status_clients.is_empty() {
+            let _ = self.render(None);
+        }
+    }
+
     pub(super) fn update_erhu_views(&mut self, output: &mut Output) {
         if self.erhu_status_clients.is_empty() {
             return;
         }
+        self.erhu_process_names.retain(|pane, _| {
+            self.tabs
+                .values()
+                .any(|tab| tab.get_pane_with_id(*pane).is_some())
+        });
         let activities = self.erhu_tab_activity();
         for id in self.erhu_status_clients.keys().copied().collect::<Vec<_>>() {
             let Some(&active) = self.active_tab_ids.get(&id) else {
@@ -168,6 +198,20 @@ impl Screen {
                 continue;
             };
             let row = bar.map(|(_, row)| row);
+            let process_name = |tab: &Tab| {
+                let pane = tab
+                    .get_active_pane_id(id)
+                    .filter(|pane| matches!(pane, PaneId::Terminal(_)))
+                    .or_else(|| {
+                        tab.get_tiled_pane_ids().into_iter().find(|pane| {
+                            matches!(pane, PaneId::Terminal(_))
+                                && tab
+                                    .get_pane_with_id(*pane)
+                                    .is_some_and(|pane| pane.selectable() && !pane.exited())
+                        })
+                    })?;
+                self.erhu_process_names.get(&pane)
+            };
             binding.views.send_if_modified(|prev| {
                 if prev.as_ref().is_some_and(|v| {
                     v.bar_row == row
@@ -178,6 +222,7 @@ impl Screen {
                             v.tabs.get(t.position).is_some_and(|entry| {
                                 entry.id == t.erhu_status_id
                                     && entry.title == t.name
+                                    && entry.process_name.as_ref() == process_name(t)
                                     && entry.activity.as_ref() == activities.get(&t.id)
                             })
                         })
@@ -195,6 +240,7 @@ impl Screen {
                         .map(|t| native_status::Tab {
                             id: t.erhu_status_id,
                             title: t.name.clone(),
+                            process_name: process_name(t).cloned(),
                             activity: activities.get(&t.id).cloned(),
                         })
                         .collect(),

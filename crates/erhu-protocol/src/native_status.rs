@@ -16,6 +16,8 @@ pub struct Tab {
     pub id: u64,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<TabActivity>,
 }
 

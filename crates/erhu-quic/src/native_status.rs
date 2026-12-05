@@ -221,7 +221,7 @@ async fn send_parts(
     tabs: &[erhu_protocol::native_status::Tab],
 ) -> Result<()> {
     // Bound each part for escaped titles and 32-scalar application names.
-    const TABS_PER_PART: usize = 7;
+    const TABS_PER_PART: usize = 6;
     let parts = tabs.len().div_ceil(TABS_PER_PART).max(1);
     for part in 0..parts {
         let tabs: Vec<_> = tabs
@@ -232,6 +232,9 @@ async fn send_parts(
                 let mut tab = json!({
                     "id":t.id.to_string(), "title": t.title.chars().take(256).collect::<String>()
                 });
+                if let Some(process_name) = &t.process_name {
+                    tab["processName"] = json!(process_name.chars().take(64).collect::<String>());
+                }
                 if let Some(activity) = &t.activity {
                     tab["activity"] = json!({
                         "state": activity.state,

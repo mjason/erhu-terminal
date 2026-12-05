@@ -2228,6 +2228,7 @@ pub(crate) struct Screen {
     hidden_plugins: HashSet<u32>,
     client_notification_protocols: HashMap<ClientId, NotificationProtocol>,
     host_notification_protocol: HostNotificationProtocol,
+    erhu_process_names: HashMap<PaneId, String>,
     erhu_status_clients: HashMap<ClientId, erhu_status::Binding>,
     client_host_terminal_env: HashMap<ClientId, BTreeMap<String, String>>,
     last_forwarded_osc7: HashMap<ClientId, Option<String>>,
@@ -2606,6 +2607,7 @@ impl Screen {
             hidden_plugins: HashSet::new(),
             client_notification_protocols: HashMap::new(),
             host_notification_protocol: HostNotificationProtocol::default(),
+            erhu_process_names: HashMap::new(),
             erhu_status_clients: HashMap::new(),
             client_host_terminal_env: HashMap::new(),
             last_forwarded_osc7: HashMap::new(),
@@ -15954,6 +15956,7 @@ pub(crate) fn screen_thread_main(
                 screen.subscribe_to_events(client_id, filter);
             },
             ScreenInstruction::NotifyEventSubscribers(event) => {
+                screen.update_erhu_process_name(&event);
                 screen.notify_event_subscribers(event);
             },
             ScreenInstruction::MirrorAttach {

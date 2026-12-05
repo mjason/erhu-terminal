@@ -122,6 +122,19 @@ async def check(binary, env, root, port, token):
                     acknowledged = True
                 elif kind == 29:
                     selected = message["activeTabId"] == target["id"]
+            frame(keys, 3, b"/bin/sleep 4\r")
+            async with asyncio.timeout(8):
+                running = await next_view(lambda view: any(
+                    tab["id"] == target["id"] and tab.get("processName") == "sleep"
+                    for tab in view["tabs"]
+                ))
+                assert next(tab for tab in running["tabs"] if tab["id"] == target["id"])["title"] == target["title"]
+                await next_view(lambda view: any(
+                    tab["id"] == target["id"] and tab.get("processName") != "sleep"
+                    for tab in view["tabs"]
+                ))
+            print("Foreground process appeared and cleared with the tab title preserved.")
+
             def target_activity(snapshot):
                 return next((tab.get("activity") for tab in snapshot["tabs"]
                              if tab["id"] == target["id"]), None)
