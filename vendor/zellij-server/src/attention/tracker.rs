@@ -376,6 +376,16 @@ impl AttentionTracker {
             .map(|t| t.records.all())
             .unwrap_or_default()
     }
+    pub(crate) fn visible_program_status(
+        &self,
+        pane_id: &PaneId,
+    ) -> Option<(AttentionStatus, ProgramStatusRecord)> {
+        let track = self.panes.get(pane_id)?;
+        if !self.config.enabled() || self.mute_scope(pane_id, track).is_some() {
+            return None;
+        }
+        track.records.deciding_record()
+    }
     pub fn pane_is_muted(&self, pane_id: &PaneId) -> bool {
         self.panes.get(pane_id).map(|t| t.muted).unwrap_or(false)
     }

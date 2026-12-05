@@ -115,36 +115,56 @@ async fn relay(
     let mut epoch = 1u64;
     let mut revision = 1u64;
     let mut pending = HashSet::new();
-    send_view(send, epoch, revision, &first).await?;
+    let mut metrics = erhu_metrics::status_summary();
+    let mut metrics_poll = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
+    metrics_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    send_view(send, epoch, revision, &first, metrics.as_deref()).await?;
+    let mut current = Some(first);
     loop {
         tokio::select! {
+            _ = metrics_poll.tick() => {
+                let latest = erhu_metrics::status_summary();
+                if latest != metrics {
+                    metrics = latest;
+                    if let Some(view) = &current {
+                        revision += 1;
+                        send_view(send, epoch, revision, view, metrics.as_deref()).await?;
+                    }
+                }
+            }
             next = listener.accept() => {
                 let (socket, _) = next?;
                 for id in pending.drain() { result(send, id, "stale_session").await?; }
                 epoch += 1;
                 revision = 0;
+                current = None;
                 let mut next = Source::new(socket);
                 if next.command(LocalCommand::Enable).await.is_ok() {
                     source = Some(next);
                 } else {
                     source = None;
                     revision += 1;
-                    send_parts(send, epoch, revision, "", None, None, &[]).await?;
+                    send_parts(send, epoch, revision, "", None, None, None, &[]).await?;
                 }
             }
             line = async {source.as_mut().unwrap().lines.next_line().await}, if source.is_some() => {
                 let Ok(Some(line)) = line else {
                     source = None;
+                    current = None;
                     for id in pending.drain() { result(send, id, "stale_session").await?; }
                     // Remove the previous overlay while Zellij is between sessions.
                     revision += 1;
-                    send_parts(send, epoch, revision, "", None, None, &[]).await?;
+                    send_parts(send, epoch, revision, "", None, None, None, &[]).await?;
                     continue;
                 };
                 match serde_json::from_str(&line)? {
                     LocalEvent::View(view) => {
                         revision += 1;
-                        send_view(send, epoch, revision, &view).await?;
+                        send_view(send, epoch, revision, &view, metrics.as_deref()).await?;
+                        current = Some(view);
                     }
                     LocalEvent::Result {id, status} if pending.remove(&id) => result(send, id, &status).await?,
                     LocalEvent::Result {..} => {}
@@ -170,7 +190,13 @@ async fn result(send: &mut SendStream, id: u32, status: &str) -> Result<()> {
     stream::send(send, Kind::StatusResult, &bytes).await
 }
 
-async fn send_view(send: &mut SendStream, epoch: u64, revision: u64, view: &View) -> Result<()> {
+async fn send_view(
+    send: &mut SendStream,
+    epoch: u64,
+    revision: u64,
+    view: &View,
+    metrics: Option<&str>,
+) -> Result<()> {
     send_parts(
         send,
         epoch,
@@ -178,6 +204,7 @@ async fn send_view(send: &mut SendStream, epoch: u64, revision: u64, view: &View
         &view.session,
         Some(view.active_tab_id),
         view.bar_row,
+        metrics,
         &view.tabs,
     )
     .await
@@ -190,24 +217,34 @@ async fn send_parts(
     session: &str,
     active: Option<u64>,
     row: Option<usize>,
+    metrics: Option<&str>,
     tabs: &[erhu_protocol::native_status::Tab],
 ) -> Result<()> {
-    // Eight 256-scalar titles fit even if every scalar needs a six-byte JSON escape.
-    let parts = tabs.len().div_ceil(8).max(1);
+    // Bound each part for escaped titles and 32-scalar application names.
+    const TABS_PER_PART: usize = 7;
+    let parts = tabs.len().div_ceil(TABS_PER_PART).max(1);
     for part in 0..parts {
         let tabs: Vec<_> = tabs
             .iter()
-            .skip(part * 8)
-            .take(8)
+            .skip(part * TABS_PER_PART)
+            .take(TABS_PER_PART)
             .map(|t| {
-                json!({
+                let mut tab = json!({
                     "id":t.id.to_string(), "title": t.title.chars().take(256).collect::<String>()
-                })
+                });
+                if let Some(activity) = &t.activity {
+                    tab["activity"] = json!({
+                        "state": activity.state,
+                        "app": activity.app.as_ref().map(|app| app.chars().take(32).collect::<String>()),
+                        "progress": activity.progress,
+                    });
+                }
+                tab
             })
             .collect();
         let bytes = serde_json::to_vec(&json!({
             "epoch":epoch.to_string(), "revision":revision.to_string(), "session":session.chars().take(256).collect::<String>(),
-            "activeTabId":active.map(|id| id.to_string()), "barRow":row, "tabs":tabs, "part":part, "parts":parts
+            "activeTabId":active.map(|id| id.to_string()), "barRow":row, "metrics":metrics, "tabs":tabs, "part":part, "parts":parts
         }))?;
         stream::send(send, Kind::StatusSnapshot, &bytes).await?;
     }

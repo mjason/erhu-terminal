@@ -15,6 +15,24 @@ pub fn runtime_directory(uid: u32) -> PathBuf {
 pub struct Tab {
     pub id: u64,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<TabActivity>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TabActivity {
+    pub state: TabActivityState,
+    pub app: Option<String>,
+    pub progress: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum TabActivityState {
+    Working,
+    Blocked,
+    Done,
+    Error,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

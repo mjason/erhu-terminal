@@ -1,5 +1,5 @@
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -108,12 +108,41 @@ fn publish(dir: &Path, snapshot: &Snapshot) -> Result<()> {
 pub fn read() -> Option<Snapshot> {
     let text = fs::read_to_string(path().join("snapshot")).ok()?;
     let mut parts = text.splitn(3, '\n');
-    let sampled = parts.next()?.parse::<u64>().ok()?;
-    if now().checked_sub(sampled)? > MAX_AGE {
+    if !is_fresh(parts.next()?) {
         return None;
     }
     parts.next()?;
     serde_json::from_str(parts.next()?).ok()
+}
+
+/// The same bounded host summary displayed by the embedded status bar.
+pub fn status_summary() -> Option<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory().ok()?.join("snapshot"))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut lines = BufReader::new(file.take(256)).lines();
+    if !is_fresh(&lines.next()?.ok()?) {
+        return None;
+    }
+    let summary = lines.next()?.ok()?;
+    (!summary.is_empty()
+        && summary
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '·' | '%' | '/' | '.')))
+    .then_some(summary)
+}
+
+fn is_fresh(sampled: &str) -> bool {
+    sampled
+        .parse::<u64>()
+        .ok()
+        .and_then(|sampled| now().checked_sub(sampled))
+        .is_some_and(|age| age <= MAX_AGE)
 }
 
 fn now() -> u64 {

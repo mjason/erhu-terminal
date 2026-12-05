@@ -1,10 +1,13 @@
 // Per-attach channel between the QUIC bridge and the screen thread.
 // Only the worker touches sockets. Slow clients retain one pending view.
 use super::*;
-use erhu_protocol::native_status::{self, LocalCommand, LocalEvent, View};
+use erhu_protocol::native_status::{
+    self, LocalCommand, LocalEvent, TabActivity, TabActivityState, View,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
+use zellij_utils::attention::AttentionStatus;
 
 #[derive(Debug, Clone)]
 pub enum Request {
@@ -106,7 +109,37 @@ impl Screen {
         self.candidate_bar(client)
     }
 
+    fn erhu_tab_activity(&self) -> BTreeMap<usize, TabActivity> {
+        self.tabs
+            .values()
+            .filter_map(|tab| {
+                let (status, record) = Self::attention_pane_ids(tab)
+                    .iter()
+                    .filter_map(|pane| self.attention.visible_program_status(pane))
+                    .filter(|(status, _)| status.is_counted())
+                    .max_by_key(|(status, record)| (*status, record.updated_ms))?;
+                let state = match status {
+                    AttentionStatus::Working => TabActivityState::Working,
+                    AttentionStatus::NeedsYou => TabActivityState::Blocked,
+                    AttentionStatus::Done => TabActivityState::Done,
+                    AttentionStatus::Failed => TabActivityState::Error,
+                    _ => return None,
+                };
+                let activity = TabActivity {
+                    state,
+                    app: record.app.map(|app| app.chars().take(32).collect()),
+                    progress: record.progress,
+                };
+                Some((tab.id, activity))
+            })
+            .collect()
+    }
+
     pub(super) fn update_erhu_views(&mut self, output: &mut Output) {
+        if self.erhu_status_clients.is_empty() {
+            return;
+        }
+        let activities = self.erhu_tab_activity();
         for id in self.erhu_status_clients.keys().copied().collect::<Vec<_>>() {
             let Some(&active) = self.active_tab_ids.get(&id) else {
                 continue;
@@ -143,7 +176,9 @@ impl Screen {
                         && v.tabs.len() == self.tabs.len()
                         && self.tabs.values().all(|t| {
                             v.tabs.get(t.position).is_some_and(|entry| {
-                                entry.id == t.erhu_status_id && entry.title == t.name
+                                entry.id == t.erhu_status_id
+                                    && entry.title == t.name
+                                    && entry.activity.as_ref() == activities.get(&t.id)
                             })
                         })
                 }) {
@@ -160,6 +195,7 @@ impl Screen {
                         .map(|t| native_status::Tab {
                             id: t.erhu_status_id,
                             title: t.name.clone(),
+                            activity: activities.get(&t.id).cloned(),
                         })
                         .collect(),
                 });

@@ -2,6 +2,7 @@
 """Linux mixed-client QUIC smoke test. Requires aioquic, pyte and openssl."""
 import asyncio
 import contextlib
+import fcntl
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 from aioquic.asyncio import connect
 from aioquic.quic.configuration import QuicConfiguration
@@ -89,6 +91,15 @@ async def check(binary, env, root, port, token):
                         return view
             first = await next_view(lambda v: v["barRow"] == 23)
             assert first["session"] == "main" and len(first["tabs"]) == 1
+            metrics_file = root / f"erhu-{os.getuid()}" / "metrics" / "snapshot"
+            for summary in ("CPU 17% · RAM 4/16G · GPU 9%", "CPU 21% · RAM 5/16G · GPU 13%"):
+                pending_sample = metrics_file.with_suffix(".next")
+                pending_sample.write_text(f"{int(time.time())}\n{summary}\n")
+                pending_sample.replace(metrics_file)
+                async with asyncio.timeout(5):
+                    updated = await next_view(lambda value: value.get("metrics") == summary)
+                assert updated["activeTabId"] == first["activeTabId"]
+            print("Live native host metrics passed.")
             frame(keys, 3, b"echo ERHU_NATIVE_LIVE; stty size\r")
             await until(lambda: any(re.fullmatch(r"\s*\d+ 100\s*", line) for line in native.display)
                         and not native.display[23].strip())
@@ -111,6 +122,27 @@ async def check(binary, env, root, port, token):
                     acknowledged = True
                 elif kind == 29:
                     selected = message["activeTabId"] == target["id"]
+            def target_activity(snapshot):
+                return next((tab.get("activity") for tab in snapshot["tabs"]
+                             if tab["id"] == target["id"]), None)
+
+            for state, suffix in (
+                ("working", ":progress=45"),
+                ("blocked", ":kind=question"),
+                ("done", ""),
+                ("error", ""),
+            ):
+                command = f"printf '\\033]7501;state={state}:app=codex{suffix}\\007'\r"
+                frame(keys, 3, command.encode())
+                updated = await next_view(lambda value: (target_activity(value) or {}).get("state") == state)
+                activity = target_activity(updated)
+                assert activity["app"] == "codex", activity
+                if state == "working":
+                    assert activity["progress"] == 45, activity
+                assert all("activity" not in tab for tab in updated["tabs"] if tab["id"] != target["id"])
+            frame(keys, 3, b"printf '\\033]7501;state=clear\\007'\r")
+            await next_view(lambda value: target_activity(value) is None)
+            print("Per-tab program activity, progress and state clearing passed.")
             for request_id, generation, tab_id, expected in (
                 (43, epoch - 1, 0, "stale_session"),
                 (44, epoch, 2**64 - 1, "tab_not_found"),
@@ -165,9 +197,14 @@ async def check(binary, env, root, port, token):
 
 async def main(binary, root):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ZELLIJ") and k != "TMUX"}
-    env.update(ZELLIJ_SOCKET_DIR=str(root / "socket"), XDG_CACHE_HOME=str(root / "cache"),
+    env.update(TMPDIR=str(root), ZELLIJ_SOCKET_DIR=str(root / "socket"), XDG_CACHE_HOME=str(root / "cache"),
                XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"),
                TERM="xterm-256color", SHELL="/bin/sh")
+    # Keep the embedded plugin from replacing deterministic samples during this test.
+    metrics_dir = root / f"erhu-{os.getuid()}" / "metrics"
+    metrics_dir.mkdir(mode=0o700, parents=True)
+    metrics_lock = (metrics_dir / "sampler.lock").open("wb")
+    fcntl.flock(metrics_lock, fcntl.LOCK_EX)
     token = os.urandom(32)
     (root / "token").write_text(token.hex())
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -184,6 +221,7 @@ async def main(binary, root):
     finally:
         server.terminate()
         await server.wait()
+        metrics_lock.close()
         # The Zellij server daemonizes. Restrict cleanup to our private socket directory.
         for path in (root / "socket").rglob("*"):
             if path.is_socket() and len(path.name) == 12:

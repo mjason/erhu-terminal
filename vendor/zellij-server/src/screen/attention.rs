@@ -31,7 +31,7 @@ pub struct ClientSessionHistory {
 use zellij_utils::input::actions::Action;
 
 impl Screen {
-    fn attention_pane_ids(tab: &Tab) -> Vec<zellij_utils::data::PaneId> {
+    pub(super) fn attention_pane_ids(tab: &Tab) -> Vec<zellij_utils::data::PaneId> {
         tab.get_all_pane_ids()
             .into_iter()
             .filter(|p| matches!(p, PaneId::Terminal(_)))

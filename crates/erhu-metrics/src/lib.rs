@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub use cache::run_worker;
+pub use cache::{run_worker, status_summary};
 pub use tui::show;
 
 #[derive(Default, Serialize, Deserialize)]
