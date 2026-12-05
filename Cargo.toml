@@ -11,7 +11,7 @@ default-members = ["crates/erhu"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 publish = false
 license = "MIT"
