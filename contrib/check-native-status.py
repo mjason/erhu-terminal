@@ -161,7 +161,15 @@ async def check(binary, env, root, port, token):
                                     for path in (root / "cache").rglob("session-metadata.kdl")))
             frame(keys, 3, b"\x04")
             await until(lambda: any("Commands" in line for line in native.display))
-            await next_view(lambda v: v["barRow"] is None)
+            # Force a fresh snapshot while the menu is open.
+            summary = "CPU 22% · RAM 5/16G · GPU 13%"
+            pending_sample.write_text(f"{int(time.time())}\n{summary}\n")
+            pending_sample.replace(metrics_file)
+            async with asyncio.timeout(5):
+                popup_view = await next_view(lambda v: v.get("metrics") == summary)
+            assert popup_view["barRow"] == 31, popup_view
+            assert not native.display[31].strip(), native.display[31]
+            assert "SPC" in legacy.display[23]
             frame(keys, 3, b"e")
             frame(keys, 3, b"s")
             def choice():

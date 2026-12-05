@@ -7151,15 +7151,17 @@ impl Tab {
             .collect()
     }
     pub(crate) fn erhu_status_bar(&self, client: ClientId) -> Option<(PaneId, usize)> {
-        if self.has_popup_for_client(client) || self.are_floating_panes_visible() {
+        if self.are_floating_panes_visible() {
             return None;
         }
         let area = *self.display_area.borrow();
+        let popups = self.popup_geoms(client);
         self.tiled_panes.get_panes().find_map(|(id, pane)| {
             let geom = pane.current_geom();
             (matches!(id, PaneId::Plugin(_)) && pane.borderless()
                 && geom.x == 0 && geom.cols.as_usize() == area.cols
                 && geom.rows.as_usize() == 1 && geom.y + 1 == area.rows
+                && !popups.iter().any(|popup| popup.y <= geom.y && geom.y < popup.y + popup.rows.as_usize())
                 && !self.tiled_panes.panes_to_hide_contains(*id)
                 && !self.tiled_panes.pane_is_collapsed(id)
                 && !self.tiled_panes.pane_is_hidden_bar(id)
