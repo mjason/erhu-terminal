@@ -35,6 +35,7 @@ jobs:
         run: |
           cargo test-fast --locked
           cargo build --release --locked -p erhu
+          python3 contrib/check-preview-routing.py target/release/erhu
           python3 contrib/check-session-manager.py target/release/erhu
           python3 contrib/check-file-transfer.py target/release/erhu
       - name: Verify release version

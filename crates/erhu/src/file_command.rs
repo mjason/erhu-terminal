@@ -28,6 +28,12 @@ pub(super) fn shell_file(args: impl Iterator<Item = std::ffi::OsString>) -> Resu
         .arg(flag("overwrite", "Replace an existing file on upload"))
         .arg(optional_path("socket", "").hide(true))
         .arg(Arg::new("session").long("session").hide(true))
+        .arg(
+            Arg::new("pane")
+                .long("pane")
+                .value_parser(value_parser!(u32))
+                .hide(true),
+        )
         .get_matches_from(std::iter::once("erhu file".into()).chain(args));
     let action: String = required(&mut args, "action");
     let path: PathBuf = required(&mut args, "path");
@@ -36,6 +42,9 @@ pub(super) fn shell_file(args: impl Iterator<Item = std::ffi::OsString>) -> Resu
         .remove_one("session")
         .or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok())
         .context("run this command from an Erhu pane")?;
+    let pane = args
+        .remove_one::<u32>("pane")
+        .or_else(|| std::env::var("ZELLIJ_PANE_ID").ok()?.parse().ok());
     let socket = match args
         .remove_one("socket")
         .or_else(|| std::env::var_os("ERHU_FILE_SOCKET").map(PathBuf::from))
@@ -55,6 +64,9 @@ pub(super) fn shell_file(args: impl Iterator<Item = std::ffi::OsString>) -> Resu
             .arg(&socket);
         if let Some(target) = &target {
             child.args(["--to", target]);
+        }
+        if let Some(pane) = pane {
+            child.args(["--pane", &pane.to_string()]);
         }
         if overwrite {
             child.arg("--overwrite");
@@ -76,6 +88,7 @@ pub(super) fn shell_file(args: impl Iterator<Item = std::ffi::OsString>) -> Resu
             action,
             path,
             session,
+            pane,
             target,
             socket,
             overwrite,

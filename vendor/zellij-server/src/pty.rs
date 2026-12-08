@@ -2031,6 +2031,10 @@ impl Pty {
                 self.terminals_with_shell_cwd.remove(&id);
                 self.resurrect_commands.remove(&id);
                 self.origin_pane_ids.remove(&id);
+                let _ = self
+                    .bus
+                    .senders
+                    .send_to_pty_writer(crate::pty_writer::PtyWriteInstruction::ForgetSubmission(id));
                 self.bus
                     .os_input
                     .as_ref()

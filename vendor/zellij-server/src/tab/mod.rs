@@ -514,6 +514,7 @@ pub(crate) struct Tab {
     mouse_help_text_visible: HashMap<ClientId, bool>,
     last_mouse_activity_time: HashMap<ClientId, Instant>,
     typed_input: TypedInput,
+    pub(crate) erhu_preview_bridges: Rc<RefCell<HashMap<ClientId, String>>>,
     local_input: HashSet<PaneId>,
     typed_into: HashSet<PaneId>,
     last_hint_text: HashMap<ClientId, BTreeMap<usize, StyledText>>,
@@ -1401,6 +1402,7 @@ impl Tab {
             mouse_help_text_visible: HashMap::new(),
             last_mouse_activity_time: HashMap::new(),
             typed_input: TypedInput::default(),
+            erhu_preview_bridges: Rc::default(),
             local_input: HashSet::new(),
             typed_into: HashSet::new(),
             last_hint_text: HashMap::new(),
@@ -5727,10 +5729,11 @@ impl Tab {
             }
         }
 
-        let more_than_enter = !key_with_modifier
+        let plain_enter = key_with_modifier
             .as_ref()
             .map(|key| key.bare_key == BareKey::Enter && key.has_no_modifiers())
-            .unwrap_or(false)
+            .unwrap_or(matches!(raw_input_bytes.as_slice(), b"\r" | b"\n" | b"\r\n"));
+        let more_than_enter = !plain_enter
             && raw_input_bytes
                 .iter()
                 .any(|byte| *byte != b'\r' && *byte != b'\n');
@@ -5750,12 +5753,21 @@ impl Tab {
                                 self.typed_into.insert(pane_id);
                             }
                         }
-                        self.senders
-                            .send_to_pty_writer(PtyWriteInstruction::Write(
+                        let instruction = if plain_enter {
+                            let bridge = client_id.and_then(|id| {
+                                self.erhu_preview_bridges.borrow().get(&id).cloned()
+                            });
+                            PtyWriteInstruction::WriteSubmission(
                                 adjusted_input,
                                 active_terminal_id,
                                 completion_tx,
-                            ))
+                                bridge,
+                            )
+                        } else {
+                            PtyWriteInstruction::Write(adjusted_input, active_terminal_id, completion_tx)
+                        };
+                        self.senders
+                            .send_to_pty_writer(instruction)
                             .with_context(err_context)?;
                     },
                     Some(AdjustedInput::ReRunCommandInThisPane(command)) => {

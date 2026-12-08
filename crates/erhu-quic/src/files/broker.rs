@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use erhu_protocol::TAKEN_OVER;
+use erhu_protocol::preview_origin::Origin;
 use quinn::Connection;
 use tokio::io::{self, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -165,6 +166,9 @@ impl Hub {
     }
 
     async fn target(&self, request: &Request) -> Result<Connection> {
+        let origin = request.origin.as_ref().filter(|_| {
+            request.target.is_none() && matches!(request.offer.action, wire::Action::Preview)
+        });
         let mut lookups = JoinSet::new();
         {
             let clients = self.clients.lock().unwrap();
@@ -179,6 +183,8 @@ impl Hub {
             {
                 if request.target.as_ref().is_some_and(|target| target != id)
                     || connection.close_reason().is_some()
+                    || matches!(origin, Some(Origin::Bridge(name))
+                        if status_socket.parent().and_then(|path| path.file_name()) != Some(name.as_ref()))
                 {
                     continue;
                 }
@@ -200,10 +206,18 @@ impl Hub {
             }
         }
         match peers.len() {
-            1 => Ok(peers.into_values().next().expect("one peer")),
+            1 if origin != Some(&Origin::Ambiguous) => {
+                Ok(peers.into_values().next().expect("one peer"))
+            }
             0 if request.target.is_some() => {
                 let target = request.target.as_deref().expect("selected target");
                 bail!("no client {target} attached to {}", request.session)
+            }
+            0 if matches!(origin, Some(Origin::Bridge(_))) => {
+                bail!(
+                    "preview sender is no longer available in {}; use --to to choose a client",
+                    request.session
+                )
             }
             0 => bail!("no remote client attached to {}", request.session),
             _ => {

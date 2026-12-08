@@ -1,6 +1,8 @@
 //! Wire framing shared by the CLI and daemon. See README.md for the Swift client contract.
 
 pub mod native_status;
+#[cfg(unix)]
+pub mod preview_origin;
 use std::io;
 
 pub const ALPN: &[u8] = b"erhu/2";

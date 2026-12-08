@@ -30,12 +30,25 @@ pub struct ShellRequest {
     pub action: Action,
     pub path: PathBuf,
     pub session: String,
+    pub pane: Option<u32>,
     pub target: Option<String>,
     pub socket: PathBuf,
     pub overwrite: bool,
 }
 
 pub async fn request(mut command: ShellRequest) -> Result<()> {
+    let origin = if matches!(command.action, Action::Preview) {
+        match (command.socket.parent(), command.pane) {
+            (Some(runtime), Some(pane)) => {
+                erhu_protocol::preview_origin::path(runtime, &command.session, pane)
+                    .and_then(|path| erhu_protocol::preview_origin::claim(&path))
+                    .unwrap_or_else(|_| Some(erhu_protocol::preview_origin::Origin::Ambiguous))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     if matches!(command.action, Action::Preview) && command.path.is_dir() {
         command.path.push("index.html");
     }
@@ -62,6 +75,7 @@ pub async fn request(mut command: ShellRequest) -> Result<()> {
         &wire::Request {
             session: command.session,
             target: command.target,
+            origin,
             offer: wire::Offer {
                 action: command.action,
                 name,

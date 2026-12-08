@@ -1,5 +1,6 @@
 use anyhow::{Result, bail, ensure};
 use erhu_protocol::MAX_PAYLOAD;
+use erhu_protocol::preview_origin::Origin;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -32,6 +33,8 @@ pub struct Offer {
 pub struct Request {
     pub session: String,
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
     pub offer: Offer,
 }
 

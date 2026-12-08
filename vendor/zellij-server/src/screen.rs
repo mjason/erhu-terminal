@@ -2230,6 +2230,7 @@ pub(crate) struct Screen {
     host_notification_protocol: HostNotificationProtocol,
     erhu_process_names: HashMap<PaneId, String>,
     erhu_status_clients: HashMap<ClientId, erhu_status::Binding>,
+    erhu_preview_bridges: Rc<RefCell<HashMap<ClientId, String>>>,
     client_host_terminal_env: HashMap<ClientId, BTreeMap<String, String>>,
     last_forwarded_osc7: HashMap<ClientId, Option<String>>,
     pub attention: crate::attention::AttentionTracker,
@@ -2609,6 +2610,7 @@ impl Screen {
             host_notification_protocol: HostNotificationProtocol::default(),
             erhu_process_names: HashMap::new(),
             erhu_status_clients: HashMap::new(),
+            erhu_preview_bridges: Rc::default(),
             client_host_terminal_env: HashMap::new(),
             last_forwarded_osc7: HashMap::new(),
             attention: crate::attention::AttentionTracker::default(),
@@ -6334,6 +6336,22 @@ impl Screen {
         client_id: ClientId,
         host_terminal_env: BTreeMap<String, String>,
     ) {
+        let mut bridges = self.erhu_preview_bridges.borrow_mut();
+        match host_terminal_env
+            .get("TERM_PROGRAM")
+            .zip(host_terminal_env.get("TERM_PROGRAM_VERSION"))
+            .and_then(|(program, version)| {
+                erhu_protocol::preview_origin::bridge_name(program, version)
+            })
+        {
+            Some(bridge) => {
+                bridges.insert(client_id, bridge.to_owned());
+            },
+            None => {
+                bridges.remove(&client_id);
+            },
+        }
+        drop(bridges);
         self.client_notification_protocols.insert(
             client_id,
             NotificationProtocol::resolve(self.host_notification_protocol, &host_terminal_env),
@@ -6671,6 +6689,7 @@ impl Screen {
         tab.update_context_menu_enabled(self.context_menu_enabled);
         tab.update_grapheme_clusters(self.grapheme_clusters);
         tab.set_live_views(self.live_views.clone());
+        tab.erhu_preview_bridges = self.erhu_preview_bridges.clone();
         self.tabs.insert(tab_id, tab);
         Ok(())
     }
@@ -7087,6 +7106,7 @@ impl Screen {
         self.client_host_focused.remove(&client_id);
         self.client_notification_protocols.remove(&client_id);
         self.erhu_status_clients.remove(&client_id);
+        self.erhu_preview_bridges.borrow_mut().remove(&client_id);
         self.client_host_terminal_env.remove(&client_id);
         self.revert_fit_disabled_without_reference_client()
             .with_context(err_context)?;

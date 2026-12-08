@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use zellij_utils::channels;
-use zellij_utils::errors::{prelude::*, ContextType, PtyWriteContext};
+use zellij_utils::errors::{ContextType, PtyWriteContext, prelude::*};
 
 use crate::route::NotificationEnd;
 use crate::thread_bus::Bus;
@@ -14,6 +14,8 @@ use crate::thread_bus::Bus;
 #[derive(Debug, Clone)]
 pub enum PtyWriteInstruction {
     Write(Vec<u8>, u32, Option<NotificationEnd>),
+    WriteSubmission(Vec<u8>, u32, Option<NotificationEnd>, Option<String>),
+    ForgetSubmission(u32),
     ResizePty(u32, u16, u16, Option<u16>, Option<u16>),
     StartCachingResizes,
     ApplyCachedResizes,
@@ -23,7 +25,9 @@ pub enum PtyWriteInstruction {
 impl From<&PtyWriteInstruction> for PtyWriteContext {
     fn from(tty_write_instruction: &PtyWriteInstruction) -> Self {
         match *tty_write_instruction {
-            PtyWriteInstruction::Write(..) => PtyWriteContext::Write,
+            PtyWriteInstruction::Write(..)
+            | PtyWriteInstruction::WriteSubmission(..)
+            | PtyWriteInstruction::ForgetSubmission(..) => PtyWriteContext::Write,
             PtyWriteInstruction::ResizePty(..) => PtyWriteContext::ResizePty,
             PtyWriteInstruction::ApplyCachedResizes => PtyWriteContext::ApplyCachedResizes,
             PtyWriteInstruction::StartCachingResizes => PtyWriteContext::StartCachingResizes,
@@ -48,6 +52,7 @@ struct PendingWrite {
     bytes: Vec<u8>,
     offset: usize,
     _completion: Option<NotificationEnd>,
+    submission: Option<Option<String>>,
 }
 
 pub(crate) fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
@@ -77,6 +82,13 @@ pub(crate) fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
         // Process the instruction if we received one
         if let Some((event, mut err_ctx)) = event {
             err_ctx.add_call(ContextType::PtyWrite((&event).into()));
+            let (event, submission) = match event {
+                PtyWriteInstruction::WriteSubmission(bytes, terminal_id, completion, bridge) => (
+                    PtyWriteInstruction::Write(bytes, terminal_id, completion),
+                    Some(bridge),
+                ),
+                event => (event, None),
+            };
             match event {
                 PtyWriteInstruction::Write(bytes, terminal_id, completion) => {
                     let queue = pending.entry(terminal_id).or_default();
@@ -99,9 +111,18 @@ pub(crate) fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
                             bytes,
                             offset: 0,
                             _completion: completion,
+                            submission,
                         });
                     }
-                },
+                }
+                PtyWriteInstruction::WriteSubmission(..) => unreachable!(),
+                PtyWriteInstruction::ForgetSubmission(id) => {
+                    pending.remove(&id);
+                    #[cfg(unix)]
+                    if let Some(path) = preview_path(id) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
                 PtyWriteInstruction::ResizePty(
                     terminal_id,
                     columns,
@@ -119,7 +140,7 @@ pub(crate) fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
                         )
                         .with_context(err_context)
                         .non_fatal();
-                },
+                }
                 PtyWriteInstruction::StartCachingResizes => {
                     // we do this because there are some logic traps inside the screen/tab/layout code
                     // the cause multiple resizes to be sent to the pty - while the last one is always
@@ -130,13 +151,13 @@ pub(crate) fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
                     // each pane
                     // the logic for this happens in the main Screen event loop
                     os_input.cache_resizes();
-                },
+                }
                 PtyWriteInstruction::ApplyCachedResizes => {
                     os_input.apply_cached_resizes();
-                },
+                }
                 PtyWriteInstruction::Exit => {
                     return Ok(());
-                },
+                }
             }
         }
 
@@ -156,6 +177,14 @@ pub(crate) fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
                     queue.pop_front();
                     continue;
                 }
+                if let Some(bridge) = front.submission.take() {
+                    #[cfg(unix)]
+                    if let Some(path) = preview_path(tid) {
+                        if let Err(error) = erhu_protocol::preview_origin::record(&path, bridge) {
+                            log::debug!("could not record preview sender for pane {tid}: {error}");
+                        }
+                    }
+                }
                 match os_input.write_to_tty_stdin(tid, remaining) {
                     Ok(0) => break, // EAGAIN — move to next terminal
                     Ok(n) => {
@@ -163,18 +192,25 @@ pub(crate) fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
                         if front.offset >= front.bytes.len() {
                             queue.pop_front();
                         }
-                    },
+                    }
                     Err(e) => {
                         // Terminal error (EBADF, EIO, etc) — clear its queue
                         Err::<(), _>(e).with_context(err_context).non_fatal();
                         queue.clear();
                         break;
-                    },
+                    }
                 }
             }
         }
         pending.retain(|_, q| !q.is_empty());
     }
+}
+
+#[cfg(unix)]
+fn preview_path(terminal_id: u32) -> Option<std::path::PathBuf> {
+    let session = zellij_utils::envs::get_session_name().ok()?;
+    let runtime = erhu_protocol::native_status::runtime_directory(unsafe { libc::geteuid() });
+    erhu_protocol::preview_origin::path(&runtime, &session, terminal_id).ok()
 }
 
 #[cfg(test)]

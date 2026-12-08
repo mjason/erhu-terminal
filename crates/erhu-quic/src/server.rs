@@ -199,9 +199,15 @@ async fn handle(
         }
     };
     let mut command = Command::new(executable);
+    let bridge_name = status.path().file_name().context("missing bridge name")?;
     command
         .args(["attach", request.session])
         .env("TERM", TERMINAL_TYPE)
+        .env(
+            "TERM_PROGRAM",
+            erhu_protocol::preview_origin::TERMINAL_PROGRAM,
+        )
+        .env("TERM_PROGRAM_VERSION", bridge_name)
         .env(crate::session_status::SOCKET_ENV, status_socket)
         .env_remove("ZELLIJ")
         .env_remove("ZELLIJ_SESSION_NAME")
@@ -209,12 +215,7 @@ async fn handle(
     let listener = if mask & erhu_protocol::NATIVE_STATUS != 0 {
         match tokio::net::UnixListener::bind(status.path().join("native")) {
             Ok(listener) => {
-                command
-                    .env("TERM_PROGRAM", erhu_protocol::native_status::PROGRAM)
-                    .env(
-                        "TERM_PROGRAM_VERSION",
-                        status.path().file_name().context("missing bridge name")?,
-                    );
+                command.env("TERM_PROGRAM", erhu_protocol::native_status::PROGRAM);
                 Some(listener)
             }
             Err(error) => {
