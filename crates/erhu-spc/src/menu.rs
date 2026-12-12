@@ -437,6 +437,7 @@ impl SpaceMenu {
                 Entry::new('p', "Switch pane…", Description::PaneList, Menu(PanesList)),
                 Entry::new('t', "Switch tab…", Description::TabList, Menu(TabsList)),
                 Entry::new('n', "New tab", Description::NewTab, NewTab),
+                Entry::new('c', "Close tab", Description::CloseTab, CloseTab),
                 Entry::new('w', "Pane tools", Description::Panes, Menu(Windows)),
                 Entry::new('e', "Session", Description::Session, Menu(Session)),
                 Entry::new('/', "Search scrollback", Description::Search, Search),
@@ -761,6 +762,7 @@ enum Command {
     Floating,
     ClosePane,
     NewTab,
+    CloseTab,
     NewSession,
     FocusTab(usize),
     FocusSession(usize),
@@ -802,6 +804,7 @@ impl Command {
             Self::NewTab => {
                 new_tab(None::<&str>, None);
             }
+            Self::CloseTab => close_focused_tab(),
             Self::NewSession => switch_session(None),
             Self::FocusTab(id) => {
                 if let Some(tab) = tabs.iter().find(|tab| tab.tab_id == id) {

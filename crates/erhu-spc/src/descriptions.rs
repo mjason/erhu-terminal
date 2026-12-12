@@ -21,6 +21,7 @@ pub enum Description {
     Floating,
     ClosePane,
     NewTab,
+    CloseTab,
     TabList,
     SessionList,
     NewSession,
@@ -78,6 +79,7 @@ impl Description {
                 "Close the focused pane and end the program running in it.",
             ),
             Self::NewTab => ("new-tab", "Start a new tab with a terminal and focus it."),
+            Self::CloseTab => ("close-tab", "Close the current tab and its panes."),
             Self::TabList => ("tab-list", "Choose a tab from the current session."),
             Self::SessionList => ("session-list", "Choose a running Erhu session."),
             Self::NewSession => (
