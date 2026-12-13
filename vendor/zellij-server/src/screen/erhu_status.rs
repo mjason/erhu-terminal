@@ -136,7 +136,22 @@ impl Screen {
             .collect()
     }
 
-    pub(super) fn update_erhu_process_name(&mut self, event: &CliEvent) {
+    pub(super) fn update_erhu_pane_status(&mut self, event: &CliEvent) {
+        if let CliEvent::PaneCwdChanged { pane_id, cwd, .. } = event {
+            let pane = PaneId::from(*pane_id);
+            if cwd.starts_with('/')
+                && cwd.chars().count() <= 4096
+                && !cwd.chars().any(char::is_control)
+            {
+                self.erhu_cwds.insert(pane, cwd.clone());
+            } else {
+                self.erhu_cwds.remove(&pane);
+            }
+            if !self.erhu_status_clients.is_empty() {
+                let _ = self.render(None);
+            }
+            return;
+        }
         let CliEvent::PaneCommandChanged {
             pane_id, command, ..
         } = event
@@ -164,11 +179,13 @@ impl Screen {
         if self.erhu_status_clients.is_empty() {
             return;
         }
-        self.erhu_process_names.retain(|pane, _| {
+        let pane_exists = |pane: &PaneId, _: &mut String| {
             self.tabs
                 .values()
                 .any(|tab| tab.get_pane_with_id(*pane).is_some())
-        });
+        };
+        self.erhu_process_names.retain(pane_exists);
+        self.erhu_cwds.retain(pane_exists);
         let activities = self.erhu_tab_activity();
         for id in self.erhu_status_clients.keys().copied().collect::<Vec<_>>() {
             let Some(&active) = self.active_tab_ids.get(&id) else {
@@ -198,9 +215,8 @@ impl Screen {
                 continue;
             };
             let row = bar.map(|(_, row)| row);
-            let process_name = |tab: &Tab| {
-                let pane = tab
-                    .get_active_pane_id(id)
+            let focused_pane = |tab: &Tab| {
+                tab.get_active_pane_id(id)
                     .filter(|pane| matches!(pane, PaneId::Terminal(_)))
                     .or_else(|| {
                         tab.get_tiled_pane_ids().into_iter().find(|pane| {
@@ -209,8 +225,7 @@ impl Screen {
                                     .get_pane_with_id(*pane)
                                     .is_some_and(|pane| pane.selectable() && !pane.exited())
                         })
-                    })?;
-                self.erhu_process_names.get(&pane)
+                    })
             };
             binding.views.send_if_modified(|prev| {
                 if prev.as_ref().is_some_and(|v| {
@@ -222,7 +237,11 @@ impl Screen {
                             v.tabs.get(t.position).is_some_and(|entry| {
                                 entry.id == t.erhu_status_id
                                     && entry.title == t.name
-                                    && entry.process_name.as_ref() == process_name(t)
+                                    && entry.process_name.as_ref()
+                                        == focused_pane(t)
+                                            .and_then(|p| self.erhu_process_names.get(&p))
+                                    && entry.cwd.as_ref()
+                                        == focused_pane(t).and_then(|p| self.erhu_cwds.get(&p))
                                     && entry.activity.as_ref() == activities.get(&t.id)
                             })
                         })
@@ -240,7 +259,12 @@ impl Screen {
                         .map(|t| native_status::Tab {
                             id: t.erhu_status_id,
                             title: t.name.clone(),
-                            process_name: process_name(t).cloned(),
+                            process_name: focused_pane(t)
+                                .and_then(|p| self.erhu_process_names.get(&p))
+                                .cloned(),
+                            cwd: focused_pane(t)
+                                .and_then(|p| self.erhu_cwds.get(&p))
+                                .cloned(),
                             activity: activities.get(&t.id).cloned(),
                         })
                         .collect(),

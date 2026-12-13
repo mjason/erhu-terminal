@@ -122,6 +122,14 @@ async def check(binary, env, root, port, token):
                     acknowledged = True
                 elif kind == 29:
                     selected = message["activeTabId"] == target["id"]
+            frame(keys, 3, b"cd /tmp && pwd\r")
+            async with asyncio.timeout(8):
+                changed = await next_view(lambda view: any(
+                    tab["id"] == target["id"] and tab.get("cwd") == "/tmp"
+                    for tab in view["tabs"]))
+            assert all(tab.get("cwd") for tab in changed["tabs"]), changed
+            assert next(tab for tab in changed["tabs"] if tab["id"] == target["id"])["title"] == target["title"]
+            print("Native initial directory and cd passed.")
             frame(keys, 3, b"/bin/sleep 4\r")
             async with asyncio.timeout(8):
                 running = await next_view(lambda view: any(

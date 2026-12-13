@@ -2229,6 +2229,7 @@ pub(crate) struct Screen {
     client_notification_protocols: HashMap<ClientId, NotificationProtocol>,
     host_notification_protocol: HostNotificationProtocol,
     erhu_process_names: HashMap<PaneId, String>,
+    erhu_cwds: HashMap<PaneId, String>,
     erhu_status_clients: HashMap<ClientId, erhu_status::Binding>,
     erhu_preview_bridges: Rc<RefCell<HashMap<ClientId, String>>>,
     client_host_terminal_env: HashMap<ClientId, BTreeMap<String, String>>,
@@ -2609,6 +2610,7 @@ impl Screen {
             client_notification_protocols: HashMap::new(),
             host_notification_protocol: HostNotificationProtocol::default(),
             erhu_process_names: HashMap::new(),
+            erhu_cwds: HashMap::new(),
             erhu_status_clients: HashMap::new(),
             erhu_preview_bridges: Rc::default(),
             client_host_terminal_env: HashMap::new(),
@@ -15976,7 +15978,7 @@ pub(crate) fn screen_thread_main(
                 screen.subscribe_to_events(client_id, filter);
             },
             ScreenInstruction::NotifyEventSubscribers(event) => {
-                screen.update_erhu_process_name(&event);
+                screen.update_erhu_pane_status(&event);
                 screen.notify_event_subscribers(event);
             },
             ScreenInstruction::MirrorAttach {

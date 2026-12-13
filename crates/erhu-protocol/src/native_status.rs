@@ -18,6 +18,8 @@ pub struct Tab {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<TabActivity>,
 }
 

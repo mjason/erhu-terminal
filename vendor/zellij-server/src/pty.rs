@@ -2342,6 +2342,7 @@ impl Pty {
     fn capture_initial_cwd(&mut self, terminal_id: u32, child_pid: u32) {
         if let Some(os_input) = self.bus.os_input.as_ref() {
             if let Some(cwd) = os_input.get_cwd(child_pid) {
+                self.notify_event_subscribers_of_cwd(PaneId::Terminal(terminal_id), &cwd);
                 self.terminal_cwds.insert(terminal_id, cwd);
             }
         }

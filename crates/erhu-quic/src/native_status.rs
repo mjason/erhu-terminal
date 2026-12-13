@@ -220,8 +220,8 @@ async fn send_parts(
     metrics: Option<&str>,
     tabs: &[erhu_protocol::native_status::Tab],
 ) -> Result<()> {
-    // Bound each part for escaped titles and 32-scalar application names.
-    const TABS_PER_PART: usize = 6;
+    // Leave room for escaped titles, session metadata and two 4096-byte paths.
+    const TABS_PER_PART: usize = 2;
     let parts = tabs.len().div_ceil(TABS_PER_PART).max(1);
     for part in 0..parts {
         let tabs: Vec<_> = tabs
@@ -234,6 +234,11 @@ async fn send_parts(
                 });
                 if let Some(process_name) = &t.process_name {
                     tab["processName"] = json!(process_name.chars().take(64).collect::<String>());
+                }
+                if let Some(cwd) = &t.cwd {
+                    if serde_json::to_vec(cwd).is_ok_and(|path| path.len() <= 4098) {
+                        tab["cwd"] = json!(cwd);
+                    }
                 }
                 if let Some(activity) = &t.activity {
                     tab["activity"] = json!({
