@@ -1,4 +1,4 @@
-use crate::files::wire;
+use crate::files::{broker::Hub, wire};
 use anyhow::{Context, Result, bail, ensure};
 use erhu_protocol::MAX_PAYLOAD;
 use serde::Deserialize;
@@ -8,7 +8,7 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::time::timeout;
@@ -21,6 +21,7 @@ static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 #[serde(default)]
 struct Request {
     op: String,
+    client: Option<String>,
     path: String,
     cwd: String,
     base: String,
@@ -29,17 +30,84 @@ struct Request {
     previous: String,
 }
 
+// Workspace operations use separate QUIC connections. Only a live terminal
+// snapshot can introduce a directory; a request path is a selector, never a grant.
+pub(crate) struct Pane {
+    cwd: PathBuf,
+    opened: Mutex<Option<Project>>,
+}
+
+#[derive(Clone)]
+struct Project {
+    root: PathBuf,
+    git: bool,
+}
+
+impl Pane {
+    fn new(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            opened: Mutex::new(None),
+        }
+    }
+
+    fn project(&self, limit: Option<&Path>, refresh: bool) -> Result<Project> {
+        let cwd = self.cwd.canonicalize()?;
+        ensure!(cwd.is_dir(), "当前终端目录不可用");
+        ensure!(
+            limit.is_none_or(|base| cwd.starts_with(base)),
+            "终端目录超出 ERHU_WORKSPACE_ROOT"
+        );
+        ensure!(
+            !cwd.components()
+                .any(|n| n.as_os_str().eq_ignore_ascii_case(".git")),
+            "不能审阅 .git 目录"
+        );
+        // Returning to an existing tab can skip open. Discover the project once
+        // per focused directory, and refresh it on each explicit open.
+        if !refresh
+            && let Some(project) = self.opened.lock().unwrap().clone()
+            && cwd.starts_with(&project.root)
+            && limit.is_none_or(|base| project.root.starts_with(base))
+        {
+            return Ok(project);
+        }
+        let repo = output(git(&cwd).args(["rev-parse", "--show-toplevel"]))
+            .ok()
+            .and_then(|v| String::from_utf8(v).ok())
+            .and_then(|s| Path::new(s.trim_end_matches('\n')).canonicalize().ok())
+            .filter(|p| cwd.starts_with(p) && limit.is_none_or(|base| p.starts_with(base)));
+        let project = Project {
+            git: repo.is_some(),
+            root: repo.unwrap_or(cwd),
+        };
+        *self.opened.lock().unwrap() = Some(project.clone());
+        Ok(project)
+    }
+
+    pub(crate) fn update(
+        slot: &mut Option<Arc<Self>>,
+        view: Option<&erhu_protocol::native_status::View>,
+    ) {
+        let cwd = view
+            .and_then(|v| v.tabs.iter().find(|t| t.id == v.active_tab_id))
+            .and_then(|t| t.cwd.as_deref())
+            .map(Path::new)
+            .filter(|p| p.is_absolute());
+        if slot.as_ref().map(|p| p.cwd.as_path()) != cwd {
+            *slot = cwd.map(|dir| Arc::new(Self::new(dir.to_owned())));
+        }
+    }
+}
+
 pub async fn handle(
+    hub: &Hub,
     body: &[u8],
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
 ) -> Result<()> {
     let slot = SLOTS.try_acquire().context("工作区忙，请重试")?;
     let q: Request = serde_json::from_slice(body)?;
-    let home = PathBuf::from(
-        std::env::var_os("ERHU_WORKSPACE_ROOT").context("服务端未设置 ERHU_WORKSPACE_ROOT")?,
-    )
-    .canonicalize()?;
     let mut data = Vec::new();
     if q.op == "save" {
         timeout(Duration::from_secs(30), async {
@@ -59,9 +127,13 @@ pub async fn handle(
         })
         .await??;
     }
+    // Recheck the active directory after receiving the entire save body.
+    let hub = hub.clone();
     let out = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        run(&home, q, data)
+        let limit = std::env::var_os("ERHU_WORKSPACE_ROOT").map(PathBuf::from);
+        let panes = hub.workspaces(q.client.as_deref())?;
+        dispatch(&panes, limit.as_deref(), q, data)
     })
     .await??;
     ensure!(out.len() <= LIMIT, "响应超过 16 MiB");
@@ -127,7 +199,65 @@ fn read(p: &Path) -> Result<Vec<u8>> {
     Ok(b)
 }
 
-fn run(home: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
+fn dispatch(
+    panes: &[Arc<Pane>],
+    limit: Option<&Path>,
+    q: Request,
+    data: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let limit = limit
+        .map(|dir| -> Result<PathBuf> {
+            ensure!(
+                dir.is_absolute() && dir.is_dir(),
+                "ERHU_WORKSPACE_ROOT 必须是有效的绝对目录"
+            );
+            Ok(dir.canonicalize()?)
+        })
+        .transpose()?;
+    let project = resolve(panes, limit.as_deref(), &q)?;
+    if q.op == "open" {
+        let branch = if project.git {
+            output(git(&project.root).args(["branch", "--show-current"])).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        return Ok(serde_json::to_vec(
+            &json!({"root":project.root,"git":project.git,"branch":String::from_utf8_lossy(&branch).trim()}),
+        )?);
+    }
+    run(&project.root, q, data)
+}
+
+fn resolve(panes: &[Arc<Pane>], limit: Option<&Path>, q: &Request) -> Result<Project> {
+    let requested = Path::new(&q.cwd);
+    let opening = q.op == "open";
+    if panes.is_empty() {
+        // Custom layouts without native status can still use an explicit root.
+        if let Some(root) = limit
+            && ((opening && q.cwd.is_empty()) || requested == root)
+        {
+            return Pane::new(root.to_owned()).project(limit, opening);
+        }
+        bail!("尚未获取当前终端目录，请等待标签栏显示路径后重试");
+    }
+    for pane in panes {
+        if opening {
+            if pane.cwd == requested || (q.client.is_some() && q.cwd.is_empty()) {
+                return pane.project(limit, true);
+            }
+        } else if requested.is_absolute() && pane.cwd.starts_with(requested) {
+            // A Git root can be above the focused directory. Never accept an
+            // arbitrary ancestor or silently retarget a pending save.
+            let project = pane.project(limit, false)?;
+            if project.root == requested {
+                return Ok(project);
+            }
+        }
+    }
+    bail!("终端目录已变化，请返回终端重新打开审阅")
+}
+
+fn run(cwd: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
     if q.op == "dev" {
         let ports = std::env::var("ERHU_PREVIEW_PORTS").unwrap_or_default();
         ensure!(
@@ -150,34 +280,9 @@ fn run(home: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
             &format!("http://127.0.0.1:{}{}", q.port, q.path),
         ]));
     }
-    let cwd = if q.cwd.is_empty() {
-        home.to_owned()
-    } else {
-        Path::new(&q.cwd).canonicalize()?
-    };
-    ensure!(
-        cwd.starts_with(home)
-            && !cwd
-                .strip_prefix(home)?
-                .components()
-                .any(|n| n.as_os_str().eq_ignore_ascii_case(".git")),
-        "终端目录超出 ERHU_WORKSPACE_ROOT"
-    );
-    if q.op == "open" {
-        let repo = output(git(&cwd).args(["rev-parse", "--show-toplevel"]))
-            .ok()
-            .and_then(|v| String::from_utf8(v).ok())
-            .and_then(|s| Path::new(s.trim_end_matches('\n')).canonicalize().ok())
-            .filter(|p| p.starts_with(home));
-        let root = repo.as_ref().unwrap_or(&cwd);
-        let branch = output(git(root).args(["branch", "--show-current"])).unwrap_or_default();
-        return Ok(serde_json::to_vec(
-            &json!({"root":root,"git":repo.is_some(),"branch":String::from_utf8_lossy(&branch).trim()}),
-        )?);
-    }
     let name = &q.path;
     if matches!(q.op.as_str(), "list" | "read" | "save") {
-        let p = checked(&cwd, name)?;
+        let p = checked(cwd, name)?;
         if q.op == "list" {
             let mut rows = vec![];
             for entry in fs::read_dir(p)? {
@@ -210,7 +315,7 @@ fn run(home: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
         tmp.persist(&p)?;
         return Ok(vec![]);
     }
-    let root = String::from_utf8(output(git(&cwd).args(["rev-parse", "--show-toplevel"]))?)?;
+    let root = String::from_utf8(output(git(cwd).args(["rev-parse", "--show-toplevel"]))?)?;
     ensure!(
         Path::new(root.trim_end_matches('\n')).canonicalize()? == cwd,
         "需要仓库根目录"
@@ -218,31 +323,31 @@ fn run(home: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
     if q.op == "snapshot" {
         let temp = tempfile::tempdir()?;
         let index = temp.path().join("index");
-        let exec = |args: &[&str]| output(git(&cwd).env("GIT_INDEX_FILE", &index).args(args));
-        if output(git(&cwd).args(["rev-parse", "--verify", "HEAD"])).is_ok() {
+        let exec = |args: &[&str]| output(git(cwd).env("GIT_INDEX_FILE", &index).args(args));
+        if output(git(cwd).args(["rev-parse", "--verify", "HEAD"])).is_ok() {
             exec(&["read-tree", "HEAD"])?;
         }
         exec(&["add", "-A", "--", "."])?;
         return exec(&["write-tree"]);
     }
     let mut bases = vec![];
-    let mut diff = git(&cwd);
+    let mut diff = git(cwd);
     let index_dir;
     let empty = || {
-        output(git(&cwd).args(["mktree"]))
+        output(git(cwd).args(["mktree"]))
             .map(|data| String::from_utf8_lossy(&data).trim().to_owned())
     };
     let empty_id;
 
     if q.base == "last" {
-        if output(git(&cwd).args(["rev-parse", "--verify", "HEAD^"])).is_ok() {
+        if output(git(cwd).args(["rev-parse", "--verify", "HEAD^"])).is_ok() {
             bases.extend(["HEAD^", "HEAD"]);
         } else {
             empty_id = empty()?;
             bases.extend([empty_id.as_str(), "HEAD"]);
         }
     } else if q.base == "HEAD" {
-        if output(git(&cwd).args(["rev-parse", "--verify", "HEAD"])).is_ok() {
+        if output(git(cwd).args(["rev-parse", "--verify", "HEAD"])).is_ok() {
             bases.push("HEAD");
         } else {
             empty_id = empty()?;
@@ -257,12 +362,12 @@ fn run(home: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
         index_dir = tempfile::tempdir()?;
         let index = index_dir.path().join("index");
         output(
-            git(&cwd)
+            git(cwd)
                 .env("GIT_INDEX_FILE", &index)
                 .args(["read-tree", &q.base]),
         )?;
         output(
-            git(&cwd)
+            git(cwd)
                 .env("GIT_INDEX_FILE", &index)
                 .args(["add", "-A", "--", "."]),
         )?;
@@ -285,7 +390,7 @@ fn run(home: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
         let mut out = output(diff.args(["--name-status", "-z", "--"]))?;
         if q.base == "HEAD" {
             let extra =
-                output(git(&cwd).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
+                output(git(cwd).args(["ls-files", "-z", "--others", "--exclude-standard"]))?;
             for path in extra.split(|b| *b == 0).filter(|p| !p.is_empty()) {
                 out.extend_from_slice(b"U\0");
                 out.extend_from_slice(path);
@@ -300,7 +405,7 @@ fn run(home: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
         "无效路径"
     );
     if q.op == "lastFile" {
-        return output(git(&cwd).args(["show", &format!("HEAD:{name}")]));
+        return output(git(cwd).args(["show", &format!("HEAD:{name}")]));
     }
     ensure!(q.op == "diff", "未知工作区请求");
     diff.args(["-U4", "--", name]);
@@ -327,12 +432,109 @@ mod tests {
             ..Default::default()
         }
     }
+    fn at(op: &str, cwd: &Path) -> Request {
+        Request {
+            cwd: cwd.to_string_lossy().into_owned(),
+            ..req(op, "")
+        }
+    }
+
+    #[test]
+    fn follows_only_the_focused_tab_and_forgets_stale_roots() -> Result<()> {
+        use erhu_protocol::native_status::{Tab, View};
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let dirs = [parent.join("one"), parent.join("two")];
+        for dir in &dirs {
+            fs::create_dir(dir)?;
+        }
+        let mut view = View {
+            session: "main".into(),
+            active_tab_id: 1,
+            bar_row: Some(24),
+            tabs: dirs
+                .iter()
+                .enumerate()
+                .map(|(id, dir)| Tab {
+                    id: id as u64,
+                    title: String::new(),
+                    process_name: None,
+                    cwd: Some(dir.to_string_lossy().into_owned()),
+                    activity: None,
+                })
+                .collect(),
+        };
+        let mut slot = None;
+        Pane::update(&mut slot, Some(&view));
+        let open = at("open", &dirs[1]);
+        let panes = slot.as_slice();
+        let project = resolve(panes, None, &open)?;
+        assert_eq!(project.root, dirs[1]);
+        assert!(!project.git);
+        assert!(resolve(panes, None, &at("open", &dirs[0])).is_err());
+        assert!(resolve(panes, None, &at("read", &parent)).is_err());
+        assert!(resolve(panes, None, &req("open", "")).is_err());
+        let bound = Request {
+            client: Some("client-1".into()),
+            ..req("open", "")
+        };
+        assert_eq!(resolve(panes, None, &bound)?.root, dirs[1]);
+        view.active_tab_id = 0;
+        Pane::update(&mut slot, Some(&view));
+        assert!(resolve(slot.as_slice(), None, &at("save", &dirs[1])).is_err());
+        assert_eq!(resolve(slot.as_slice(), None, &bound)?.root, dirs[0]);
+        view.tabs[0].cwd = None;
+        Pane::update(&mut slot, Some(&view));
+        assert!(slot.is_none());
+        assert!(resolve(slot.as_slice(), None, &open).is_err());
+        assert!(resolve(slot.as_slice(), None, &bound).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn git_discovery_respects_optional_boundary() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().canonicalize()?;
+        output(git(&repo).arg("init"))?;
+        let sub = repo.join("src");
+        fs::create_dir(&sub)?;
+        let panes = [Arc::new(Pane::new(sub.clone()))];
+        let open = at("open", &sub);
+        let result = resolve(&panes, None, &open)?;
+        assert!(result.git);
+        assert_eq!(result.root, repo);
+        assert!(resolve(&panes, None, &at("changes", &repo)).is_ok());
+        assert!(resolve(&panes, None, &at("open", &repo)).is_err());
+        assert!(resolve(&panes, Some(&sub), &at("save", &repo)).is_err());
+        let limited = resolve(&panes, Some(&sub), &open)?;
+        assert!(!limited.git);
+        assert_eq!(limited.root, sub);
+        assert!(resolve(&panes, Some(&repo.join("other")), &open).is_err());
+        assert!(dispatch(&panes, Some(Path::new(".")), open, vec![]).is_err());
+        assert_eq!(resolve(&[], Some(&sub), &req("open", ""))?.root, sub);
+        assert!(resolve(&[], Some(&sub), &at("read", &repo)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn symlinked_pane_cannot_escape_configured_root() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let limit = base.join("allowed");
+        fs::create_dir(&limit)?;
+        let link = limit.join("link");
+        std::os::unix::fs::symlink(&base, &link)?;
+        let panes = [Arc::new(Pane::new(link.clone()))];
+        assert!(resolve(&panes, Some(&limit), &at("open", &link)).is_err());
+        Ok(())
+    }
+
     #[test]
     fn save_checks_original_and_scope() -> Result<()> {
         let t = tempfile::tempdir()?;
         let dir = t.path().canonicalize()?;
         fs::write(dir.join("test"), "old")?;
-        std::os::unix::fs::symlink("/", &dir.join("outside"))?;
+        std::os::unix::fs::symlink("/", dir.join("outside"))?;
         for name in ["../test", "/test", "outside/etc/hosts", ".git/config"] {
             assert!(checked(&dir, name).is_err());
         }

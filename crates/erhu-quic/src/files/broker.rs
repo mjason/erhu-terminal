@@ -15,6 +15,7 @@ use tokio::time::timeout;
 
 use super::wire::{self, Request};
 use crate::input_method::{Registry, SIGNAL};
+use crate::workspace::Pane;
 
 #[derive(Clone, Default)]
 pub struct Hub {
@@ -33,6 +34,7 @@ struct Peer {
     status_socket: PathBuf,
     connection: Connection,
     ended: watch::Receiver<()>,
+    workspace: Option<Arc<Pane>>,
 }
 
 pub struct Registration {
@@ -48,12 +50,39 @@ impl Drop for Registration {
 }
 
 impl Registration {
+    pub(crate) fn set_workspace(&self, view: Option<&erhu_protocol::native_status::View>) {
+        let mut clients = self.hub.clients.lock().unwrap();
+        if let Some(peer) = clients.peers.get_mut(&self.id) {
+            Pane::update(&mut peer.workspace, view);
+        }
+    }
+
     pub async fn takeover(&self) -> Result<u16> {
         self.hub.takeover(&self.id).await
     }
 }
 
 impl Hub {
+    pub(crate) fn workspaces(&self, client: Option<&str>) -> Result<Vec<Arc<Pane>>> {
+        let clients = self.clients.lock().unwrap();
+        let live = |peer: &&Peer| peer.connection.close_reason().is_none();
+        if let Some(id) = client {
+            let peer = clients
+                .peers
+                .get(id)
+                .filter(live)
+                .context("终端已断开，请重新连接")?;
+            return Ok(peer.workspace.iter().cloned().collect());
+        }
+        // ErhuX 0.1.19 identifies the foreground pane by its directory alone.
+        Ok(clients
+            .peers
+            .values()
+            .filter(live)
+            .filter_map(|p| p.workspace.clone())
+            .collect())
+    }
+
     pub fn register(
         &self,
         status_socket: PathBuf,
@@ -83,6 +112,7 @@ impl Hub {
                 status_socket,
                 connection,
                 ended,
+                workspace: None,
             },
         );
         Ok(Registration {

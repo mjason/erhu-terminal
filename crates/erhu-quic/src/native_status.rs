@@ -14,6 +14,7 @@ use tokio::net::{
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+use crate::files::broker::Registration;
 use crate::stream;
 
 struct Source {
@@ -78,7 +79,7 @@ impl Channel {
         .await?
     }
 
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(self, registration: &Registration) -> Result<()> {
         let Self {
             listener,
             source,
@@ -89,7 +90,7 @@ impl Channel {
         let (requests, input) = mpsc::channel(8);
         tokio::select! {
             result = read_requests(&mut recv, requests) => result,
-            result = relay(listener, source, first, &mut send, input) => result,
+            result = relay(listener, source, first, &mut send, input, registration) => result,
         }
     }
 }
@@ -110,6 +111,7 @@ async fn relay(
     first: View,
     send: &mut SendStream,
     mut input: mpsc::Receiver<SelectTab>,
+    registration: &Registration,
 ) -> Result<()> {
     let mut source = Some(source);
     let mut epoch = 1u64;
@@ -121,6 +123,7 @@ async fn relay(
         Duration::from_secs(1),
     );
     metrics_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    registration.set_workspace(Some(&first));
     send_view(send, epoch, revision, &first, metrics.as_deref()).await?;
     let mut current = Some(first);
     loop {
@@ -137,6 +140,7 @@ async fn relay(
             }
             next = listener.accept() => {
                 let (socket, _) = next?;
+                registration.set_workspace(None);
                 for id in pending.drain() { result(send, id, "stale_session").await?; }
                 epoch += 1;
                 revision = 0;
@@ -153,6 +157,7 @@ async fn relay(
             line = async {source.as_mut().unwrap().lines.next_line().await}, if source.is_some() => {
                 let Ok(Some(line)) = line else {
                     source = None;
+                    registration.set_workspace(None);
                     current = None;
                     for id in pending.drain() { result(send, id, "stale_session").await?; }
                     // Remove the previous overlay while Zellij is between sessions.
@@ -162,6 +167,7 @@ async fn relay(
                 };
                 match serde_json::from_str(&line)? {
                     LocalEvent::View(view) => {
+                        registration.set_workspace(Some(&view));
                         revision += 1;
                         send_view(send, epoch, revision, &view, metrics.as_deref()).await?;
                         current = Some(view);

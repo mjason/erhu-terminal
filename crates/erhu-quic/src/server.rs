@@ -144,7 +144,7 @@ async fn handle(
         if let Some((auth, body)) = bytes.split_first_chunk::<TOKEN_LEN>()
             && bool::from(token.ct_eq(auth))
         {
-            if let Err(error) = crate::workspace::handle(body, &mut send, &mut recv).await {
+            if let Err(error) = crate::workspace::handle(&hub, body, &mut send, &mut recv).await {
                 wire::error(&mut send, &error).await;
             }
         } else {
@@ -281,7 +281,7 @@ async fn handle(
         async {
             tokio::select! {
                 status = async {
-                    if let Some(native) = native { native.run().await } else { std::future::pending().await }
+                    if let Some(native) = native { native.run(&registration).await } else { std::future::pending().await }
                 } => status.and_then(|()| anyhow::bail!("status channel closed")),
                 error = connection.closed() => Err(error.into()),
                 inbound = receive_input(&mut recv, &pty, &registration, &replies) => {

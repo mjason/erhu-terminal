@@ -111,13 +111,15 @@ TakeoverResult  0e 00 00 00 07  00 00 00 2a 00 00 01
 
 ## 工作区审阅
 
-Erhu 0.1.11 起支持 `Workspace`（ID 32），默认关闭。服务端设置 `ERHU_WORKSPACE_ROOT` 后启用，配置范围和保存限制见 [ErhuX 工作区](../README.md#erhux-工作区)。
+Erhu 0.1.11 引入 `Workspace`（ID 32），该版本要求配置 `ERHU_WORKSPACE_ROOT`。0.1.12 起默认跟随聚焦窗格的目录，配置范围和保存限制见 [ErhuX 工作区](../README.md#erhux-工作区)。
 
 每个请求打开独立的 QUIC 连接。首帧 payload 是 32 字节令牌和 UTF-8 JSON。认证失败返回 `Error`（8）。请求失败返回 `Error`（22），成功返回零个或多个 `Data`（20）和一个空 `Done`（21），响应内容上限为 16 MiB。除 `save` 外，客户端在首帧后结束发送。
 
+请求可携带 `client`，值为终端附加成功后返回的客户端标识。重连后使用新标识。该字段用于选择连接，不能替代令牌认证。服务端依据原生状态快照中的活动标签及聚焦窗格校验目录。ErhuX 0.1.19 不传 `client`，服务端通过绝对路径匹配当前在线连接。后续文件操作必须匹配服务端解析出的项目根目录。没有可用的窗格目录时，仅可使用显式配置的根目录。
+
 | op | 参数及返回值 |
 | --- | --- |
-| open | `cwd` 为终端当前绝对路径，留空使用工作区根目录。返回含 `root`、`branch`、`git` 的 JSON 对象。后续请求以 `root` 作为 `cwd` |
+| open | `cwd` 为终端当前绝对路径。指定 `client` 时可以留空，由服务端从该连接的活动窗格读取。返回含 `root`、`branch`、`git` 的 JSON 对象。后续请求以 `root` 作为 `cwd` |
 | list、read | `path` 是相对路径。列目录返回由 `name`、`dir` 组成的 JSON 对象数组，读取返回原始字节 |
 | save | 发送串联的原文与 UTF-8 新内容，按 `Data` 分帧并以空 `Done` 结束。`original` 为原文字节数。远端内容与原文不一致时拒绝写入 |
 | changes、diff、lastFile | `base` 为 `HEAD`、`last` 或快照树 ID。变更列表用 NUL 分隔状态和路径，未跟踪文件标为 `U`。差异按 `path` 查询，重命名可附 `previous`。lastFile 读取 HEAD 版本 |
