@@ -34,3 +34,5 @@ fn read_token(path: &Path) -> Result<[u8; TOKEN_LEN]> {
     }
     Ok(token)
 }
+
+mod workspace;

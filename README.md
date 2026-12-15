@@ -171,3 +171,11 @@ erhu --version
 ## 许可证
 
 Erhu 自有代码使用 [MIT 许可证](LICENSE)。发行包中的第三方许可证位于 `licenses/`。
+
+## ErhuX 工作区
+
+启动 service 前设置 `ERHU_WORKSPACE_ROOT` 为允许审阅和编辑的目录绝对路径。默认不启用。只对可信项目开放，使用受限的服务用户。拥有终端访问令牌的客户端可以在此范围内列出和读取文件、替换已有文本、运行 Git 查询并创建快照。该选项不限制终端本身的权限。使用系统 Git，项目配置和过滤器需可信。快照以临时索引和 Git 的 write-tree 实现，未忽略文件会进入对象库，正常的 Git 清理可能移除无引用的快照。保存采用原文校验和临时文件替换，无法锁住其他进程，文件所有者、扩展属性或硬链接关系可能变化。
+
+可选设置 `ERHU_PREVIEW_PORTS=3000,5173` 放行指定的本机 HTTP 开发端口。需要 curl，仅用于可信页面，勿放行内部管理端口。每个资源经独立的已认证 QUIC 连接请求，使用 GET，不跟随跳转。
+
+工作区请求使用首帧 32，正文为 32 字节令牌和 UTF-8 JSON。op 为 open、list、read、save、changes、diff、lastFile、snapshot 或 dev。cwd 为绝对目录，path 为仓库相对路径或开发页面路径，base 为 HEAD、last 或树对象 ID。save 后跟 DATA 帧和 DONE，original 指定原文占据的前缀字节数。响应为 DATA 帧后接 DONE，失败为 ERROR (22)。响应上限 16 MiB。

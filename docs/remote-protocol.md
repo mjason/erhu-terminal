@@ -6,7 +6,7 @@
 
 使用 QUIC 可靠字节流，默认 UDP 端口为 `28473`，TLS ALPN 为区分大小写的 ASCII `erhu/2`。客户端按连接使用的 DNS 名或 IP 校验证书 SAN，并验证可信 CA。应用认证使用 32 字节令牌。CLI 的令牌文件为 64 个十六进制字符，去除首尾空白后解码为原始字节。
 
-完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach`、`AttachWithInputMethod` 或 `AttachWithCapabilities` 连接终端，用 `ListSessions` 查询会话，或用 `ClipboardUpload` / `ClipboardFileUpload` 上传剪贴板内容。附加终端后，服务端可在同一连接上主动打开额外的双向流，用于文件操作、网页预览或已协商的原生状态栏。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
+完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach`、`AttachWithInputMethod` 或 `AttachWithCapabilities` 连接终端，用 `ListSessions` 查询会话，用 `ClipboardUpload` / `ClipboardFileUpload` 上传剪贴板内容，或用 `Workspace` 请求项目文件和 Git 信息。附加终端后，服务端可在同一连接上主动打开额外的双向流，用于文件操作、网页预览或已协商的原生状态栏。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
 
 所有流使用相同帧头，其后紧跟 payload。
 
@@ -108,6 +108,21 @@ TakeoverResult  0e 00 00 00 07  00 00 00 2a 00 00 01
 普通文件使用 `ClipboardFileUpload`（ID 26），payload 由 32 字节令牌和紧随其后的 UTF-8 文件名组成。文件名最多 255 字节，不含路径分隔符和控制字符，也不能是空字符串、`.` 或 `..`。沿用相同的 `Accept`、`Data` 和 `Done` 流程及大小限制。允许空文件，服务端在独立目录里按原名保存每次上传。
 
 成功响应中的路径是原始文件系统路径。向 shell 命令行插入时，客户端须按目标 shell 的参数引用规则转义整条路径，包括空格、引号和其他特殊字符；面向附件输入框时使用该应用的路径规则。支持图片输入的 Codex CLI 会把支持的图片识别成附件，并可按普通文件的路径读取文件。提交由用户触发。
+
+## 工作区审阅
+
+Erhu 0.1.11 起支持 `Workspace`（ID 32），默认关闭。服务端设置 `ERHU_WORKSPACE_ROOT` 后启用，配置范围和保存限制见 [ErhuX 工作区](../README.md#erhux-工作区)。
+
+每个请求打开独立的 QUIC 连接。首帧 payload 是 32 字节令牌和 UTF-8 JSON。认证失败返回 `Error`（8）。请求失败返回 `Error`（22），成功返回零个或多个 `Data`（20）和一个空 `Done`（21），响应内容上限为 16 MiB。除 `save` 外，客户端在首帧后结束发送。
+
+| op | 参数及返回值 |
+| --- | --- |
+| open | `cwd` 为终端当前绝对路径，留空使用工作区根目录。返回含 `root`、`branch`、`git` 的 JSON 对象。后续请求以 `root` 作为 `cwd` |
+| list、read | `path` 是相对路径。列目录返回由 `name`、`dir` 组成的 JSON 对象数组，读取返回原始字节 |
+| save | 发送串联的原文与 UTF-8 新内容，按 `Data` 分帧并以空 `Done` 结束。`original` 为原文字节数。远端内容与原文不一致时拒绝写入 |
+| changes、diff、lastFile | `base` 为 `HEAD`、`last` 或快照树 ID。变更列表用 NUL 分隔状态和路径，未跟踪文件标为 `U`。差异按 `path` 查询，重命名可附 `previous`。lastFile 读取 HEAD 版本 |
+| snapshot | 返回当前工作树快照的 Git 树 ID，不改变暂存区 |
+| dev | `port` 须在 `ERHU_PREVIEW_PORTS` 中，`path` 以斜杠开头。返回本机 HTTP GET 响应正文 |
 
 ## 服务端发起的操作流
 

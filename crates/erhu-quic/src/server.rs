@@ -140,6 +140,20 @@ async fn handle(
         }
         return finish(&mut send).await;
     }
+    if kind == Kind::Workspace {
+        if let Some((auth, body)) = bytes.split_first_chunk::<TOKEN_LEN>()
+            && bool::from(token.ct_eq(auth))
+        {
+            if let Err(error) = crate::workspace::handle(body, &mut send, &mut recv).await {
+                wire::error(&mut send, &error).await;
+            }
+        } else {
+            stream::send(&mut send, Kind::Error, b"workspace rejected").await?;
+        }
+        finish(&mut send).await?;
+        let _ = timeout(Duration::from_secs(5), connection.closed()).await;
+        return Ok(());
+    }
     if matches!(kind, Kind::ClipboardUpload | Kind::ClipboardFileUpload) {
         let (credential, name) = if kind == Kind::ClipboardUpload {
             (bytes, None)
