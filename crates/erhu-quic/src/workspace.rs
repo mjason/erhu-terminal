@@ -4,8 +4,9 @@ use erhu_protocol::MAX_PAYLOAD;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
+    collections::HashSet,
     fs,
-    io::{Read, Write},
+    io::{BufWriter, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -225,6 +226,9 @@ fn dispatch(
             &json!({"root":project.root,"git":project.git,"branch":String::from_utf8_lossy(&branch).trim()}),
         )?);
     }
+    if q.op == "list" {
+        return list(&project, &q.path);
+    }
     run(&project.root, q, data)
 }
 
@@ -257,6 +261,76 @@ fn resolve(panes: &[Arc<Pane>], limit: Option<&Path>, q: &Request) -> Result<Pro
     bail!("终端目录已变化，请返回终端重新打开审阅")
 }
 
+fn list(project: &Project, name: &str) -> Result<Vec<u8>> {
+    let dir = checked(&project.root, name)?;
+    let mut entries = vec![];
+    for entry in fs::read_dir(&dir)? {
+        let e = entry?;
+        let t = e.file_type()?;
+        if (t.is_file() || t.is_dir())
+            && let Ok(n) = e.file_name().into_string()
+            && !n.eq_ignore_ascii_case(".git")
+        {
+            entries.push((n, t.is_dir()));
+            ensure!(entries.len() <= 30000, "目录条目过多");
+        }
+    }
+    // Git metadata is optional. Failure must not prevent browsing files.
+    let ignored = if project.git && !entries.is_empty() {
+        ignored_entries(&project.root, dir.strip_prefix(&project.root)?, &entries)
+            .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+    let rows: Vec<_> = entries
+        .into_iter()
+        .map(|(name, dir)| {
+            let mut row = json!({"name":name,"dir":dir});
+            if ignored.contains(&name) {
+                row["ignored"] = json!(true);
+            }
+            row
+        })
+        .collect();
+    Ok(serde_json::to_vec(&rows)?)
+}
+
+fn ignored_entries(
+    root: &Path,
+    folder: &Path,
+    entries: &[(String, bool)],
+) -> Result<HashSet<String>> {
+    // One Git process per listing. NUL framing preserves newlines and ./ protects
+    // leading colons since check-ignore rejects --literal-pathspecs.
+    let mut input = BufWriter::new(tempfile::tempfile()?);
+    let prefix = if folder.as_os_str().is_empty() {
+        "./".to_owned()
+    } else {
+        format!("./{}/", folder.to_str().context("无效路径")?)
+    };
+    // check-ignore echoes a subset of its input. Bound both even when a
+    // deeply nested directory has thousands of entries.
+    let mut bytes = 0;
+    for (name, _) in entries {
+        bytes += prefix.len() + name.len() + 1;
+        ensure!(bytes <= LIMIT, "目录路径总长度超过限制");
+        write!(input, "{prefix}{name}\0")?;
+    }
+    input.rewind()?;
+    let result = git(root)
+        .args(["--no-literal-pathspecs", "check-ignore", "-z", "--stdin"])
+        .stdin(input.into_inner()?)
+        .stderr(Stdio::null())
+        .output()?;
+    if !result.status.success() {
+        return Ok(HashSet::new());
+    }
+    Ok(std::str::from_utf8(&result.stdout)?
+        .split_terminator('\0')
+        .filter_map(|p| p.strip_prefix(&prefix).map(str::to_owned))
+        .collect())
+}
+
 fn run(cwd: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
     if q.op == "dev" {
         let ports = std::env::var("ERHU_PREVIEW_PORTS").unwrap_or_default();
@@ -281,25 +355,8 @@ fn run(cwd: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
         ]));
     }
     let name = &q.path;
-    if matches!(q.op.as_str(), "list" | "read" | "save") {
+    if matches!(q.op.as_str(), "read" | "save") {
         let p = checked(cwd, name)?;
-        if q.op == "list" {
-            let mut rows = vec![];
-            for entry in fs::read_dir(p)? {
-                let e = entry?;
-                let t = e.file_type()?;
-                if !t.is_file() && !t.is_dir() {
-                    continue;
-                }
-                if let Ok(n) = e.file_name().into_string()
-                    && !n.eq_ignore_ascii_case(".git")
-                {
-                    rows.push(json!({"name":n,"dir":t.is_dir()}));
-                    ensure!(rows.len() <= 30000, "目录条目过多");
-                }
-            }
-            return Ok(serde_json::to_vec(&rows)?);
-        }
         if q.op == "read" {
             return read(&p);
         }
@@ -553,6 +610,49 @@ mod tests {
         assert_eq!(run(&dir, req("read", "test"), vec![])?, b"new");
         Ok(())
     }
+    #[test]
+    fn lists_ignored_names_without_hiding_files_or_changing_status() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let dir = t.path().canonicalize()?;
+        output(git(&dir).arg("init"))?;
+        fs::create_dir(dir.join("out"))?;
+        fs::create_dir(dir.join("子目录"))?;
+        fs::write(dir.join(".gitignore"), "out/\n*.log\n:abc\n")?;
+        fs::write(dir.join("子目录/.gitignore"), "!keep.log\n")?;
+        for file in [
+            "out/report.html",
+            "子目录/keep.log",
+            "子目录/换\n行.log",
+            "tracked.log",
+            ":abc",
+        ] {
+            fs::write(dir.join(file), "")?;
+        }
+        output(git(&dir).args(["add", "-f", "tracked.log"]))?;
+        let project = Project {
+            root: dir.clone(),
+            git: true,
+        };
+        let rows = |path: &str| -> Result<Vec<serde_json::Value>> {
+            Ok(serde_json::from_slice(&list(&project, path)?)?)
+        };
+        let root = rows("")?;
+        assert!(root.contains(&json!({"name":"out","dir":true,"ignored":true})));
+        assert!(root.contains(&json!({"name":":abc","dir":false,"ignored":true})));
+        assert!(root.contains(&json!({"name":"tracked.log","dir":false})));
+        assert!(rows("out")?.contains(&json!({"name":"report.html","dir":false,"ignored":true})));
+        let nested = rows("子目录")?;
+        assert!(nested.contains(&json!({"name":"keep.log","dir":false})));
+        assert!(nested.contains(&json!({"name":"换\n行.log","dir":false,"ignored":true})));
+        assert!(list(&project, "../").is_err());
+        let limited = Project {
+            root: dir,
+            git: false,
+        };
+        assert!(!String::from_utf8(list(&limited, "")?)?.contains("ignored"));
+        Ok(())
+    }
+
     #[test]
     fn snapshot_includes_untracked_without_staging() -> Result<()> {
         let t = tempfile::tempdir()?;

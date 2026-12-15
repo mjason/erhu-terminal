@@ -131,7 +131,7 @@ Erhu 0.1.11 引入 `Workspace`（ID 32），该版本要求配置 `ERHU_WORKSPAC
 | op | 参数及返回值 |
 | --- | --- |
 | open | `cwd` 为终端当前绝对路径。指定 `client` 时可以留空，由服务端从该连接的活动窗格读取。返回含 `root`、`branch`、`git` 的 JSON 对象。后续请求以 `root` 作为 `cwd` |
-| list、read | `path` 是相对路径。列目录返回由 `name`、`dir` 组成的 JSON 对象数组，读取返回原始字节 |
+| list、read | `path` 是相对路径。列目录返回 JSON 对象数组，每项包含 `name`、`dir`。Git 忽略的条目可附带 `ignored: true`，未提供时按普通条目展示。读取文件返回原始字节 |
 | save | 发送串联的原文与 UTF-8 新内容，按 `Data` 分帧并以空 `Done` 结束。`original` 为原文字节数。远端内容与原文不一致时拒绝写入 |
 | changes、diff、lastFile | `base` 为 `HEAD`、`last` 或快照树 ID。变更列表用 NUL 分隔状态和路径，未跟踪文件标为 `U`。差异按 `path` 查询，重命名可附 `previous`。lastFile 读取 HEAD 版本 |
 | snapshot | 返回当前工作树快照的 Git 树 ID，不改变暂存区 |
