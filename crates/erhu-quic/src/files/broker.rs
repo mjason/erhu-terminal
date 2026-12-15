@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use erhu_protocol::TAKEN_OVER;
 use erhu_protocol::preview_origin::Origin;
+use erhu_protocol::{Attach, ResumeId, SESSION_RESUME, TAKEN_OVER};
 use quinn::Connection;
 use tokio::io::{self, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -20,18 +20,22 @@ use crate::workspace::Pane;
 #[derive(Clone, Default)]
 pub struct Hub {
     clients: Arc<Mutex<Clients>>,
-    takeover: Arc<AsyncMutex<()>>,
+    admission: Arc<AsyncMutex<()>>,
 }
 
 #[derive(Default)]
 struct Clients {
     next: u64,
     peers: BTreeMap<String, Peer>,
+    // A dormant window only needs its opaque ID and last known session.
+    dormant: VecDeque<(ResumeId, String)>,
 }
 
 #[derive(Clone)]
 struct Peer {
     status_socket: PathBuf,
+    session: String,
+    resume_id: Option<ResumeId>,
     connection: Connection,
     ended: watch::Receiver<()>,
     workspace: Option<Arc<Pane>>,
@@ -39,13 +43,20 @@ struct Peer {
 
 pub struct Registration {
     pub id: String,
+    pub resume_id: Option<ResumeId>,
     hub: Hub,
     _ended: watch::Sender<()>,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.hub.clients.lock().unwrap().peers.remove(&self.id);
+        let mut clients = self.hub.clients.lock().unwrap();
+        if let Some(peer) = clients.peers.remove(&self.id)
+            && let Some(id) = peer.resume_id
+        {
+            clients.dormant.push_front((id, peer.session));
+            clients.dormant.truncate(256);
+        }
     }
 }
 
@@ -53,7 +64,16 @@ impl Registration {
     pub(crate) fn set_workspace(&self, view: Option<&erhu_protocol::native_status::View>) {
         let mut clients = self.hub.clients.lock().unwrap();
         if let Some(peer) = clients.peers.get_mut(&self.id) {
+            if let Some(view) = view.filter(|view| !view.session.is_empty()) {
+                peer.session.clone_from(&view.session);
+            }
             Pane::update(&mut peer.workspace, view);
+        }
+    }
+
+    pub fn disable_resume(&self) {
+        if let Some(peer) = self.hub.clients.lock().unwrap().peers.get_mut(&self.id) {
+            peer.resume_id = None;
         }
     }
 
@@ -83,13 +103,29 @@ impl Hub {
             .collect())
     }
 
-    pub fn register(
+    // The same gate covers ordinary attaches, guarded resumes and takeovers.
+    // Never hold the synchronous peer lock across a status socket read.
+    pub async fn register(
         &self,
         status_socket: PathBuf,
-        name: Option<&str>,
+        request: &Attach<'_>,
         connection: Connection,
+        mask: u32,
+        resume: Option<ResumeId>,
     ) -> Result<Registration> {
+        let _guard = self.admission.lock().await;
+        let resume_id = if let Some(id) = resume {
+            self.check_resume(id, request.session).await?;
+            Some(id)
+        } else if mask & SESSION_RESUME != 0 {
+            let mut id = [0; 16];
+            getrandom::fill(&mut id).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Some(id)
+        } else {
+            None
+        };
         let mut clients = self.clients.lock().unwrap();
+        let name = request.client;
         let id = if let Some(name) = name {
             ensure!(
                 !clients.peers.contains_key(name),
@@ -110,6 +146,8 @@ impl Hub {
             id.clone(),
             Peer {
                 status_socket,
+                session: request.session.to_owned(),
+                resume_id,
                 connection,
                 ended,
                 workspace: None,
@@ -117,16 +155,75 @@ impl Hub {
         );
         Ok(Registration {
             id,
+            resume_id,
             hub: self.clone(),
             _ended: ended_tx,
         })
     }
 
+    async fn check_resume(&self, id: ResumeId, session: &str) -> Result<()> {
+        let mut lookups = JoinSet::new();
+        {
+            let clients = self.clients.lock().unwrap();
+            for (name, peer) in &clients.peers {
+                if peer.connection.close_reason().is_some() {
+                    continue;
+                }
+                let name = name.clone();
+                let socket = peer.status_socket.clone();
+                lookups.spawn(async move { (name, crate::session_status::current(&socket).await) });
+            }
+        }
+        let mut sessions = BTreeMap::new();
+        while let Some(result) = lookups.join_next().await {
+            let (name, current) = result?;
+            if let Ok(current) = current
+                && !current.is_empty()
+            {
+                sessions.insert(name, current);
+            }
+        }
+        let mut clients = self.clients.lock().unwrap();
+        let mut busy = false;
+        let mut known = clients
+            .dormant
+            .iter()
+            .any(|(key, name)| *key == id && name == session);
+        for (name, peer) in &clients.peers {
+            // A newly reserved attachment may not have its socket yet.
+            let current = sessions.get(name).unwrap_or(&peer.session);
+            if peer.resume_id == Some(id) {
+                ensure!(current == session, "resume_expired");
+                known = true;
+            } else if current == session && peer.connection.close_reason().is_none() {
+                busy = true;
+            }
+        }
+        ensure!(known, "resume_expired");
+        // A terminated window can leave a bridge alive until QUIC times out.
+        // Retire that window even when another client blocks the new attach.
+        for peer in clients
+            .peers
+            .values_mut()
+            .filter(|p| p.resume_id == Some(id))
+        {
+            if !busy {
+                // The replacement registration now owns the ID. Otherwise the
+                // old registration returns it to the dormant list on drop.
+                peer.resume_id = None;
+            }
+            peer.connection.close(TAKEN_OVER.into(), b"window resumed");
+        }
+        ensure!(!busy, "session_busy");
+        clients.dormant.retain(|(key, _)| *key != id);
+        Ok(())
+    }
+
     async fn takeover(&self, id: &str) -> Result<u16> {
         let _takeover = self
-            .takeover
+            .admission
             .try_lock()
-            .context("another takeover is in progress")?;
+            .context("another attachment or takeover is in progress")?;
         let (requester, peers) = {
             let clients = self.clients.lock().unwrap();
             let requester = clients
@@ -179,6 +276,23 @@ impl Hub {
             "client switched sessions during takeover"
         );
 
+        // Also invalidate sleeping clients that missed the QUIC close.
+        {
+            let mut clients = self.clients.lock().unwrap();
+            clients.dormant.retain(|(_, name)| *name != session);
+            for (peer_id, peer) in &mut clients.peers {
+                if peer_id == id {
+                    continue;
+                }
+                if (peer.session == session && peer.connection.close_reason().is_some())
+                    || victims
+                        .iter()
+                        .any(|victim| victim.status_socket == peer.status_socket)
+                {
+                    peer.resume_id = None;
+                }
+            }
+        }
         let count = u16::try_from(victims.len())?;
         for peer in &victims {
             peer.connection

@@ -176,14 +176,21 @@ async fn handle(
         return Ok(());
     }
     let handshake = match kind {
-        Kind::AttachWithCapabilities => erhu_protocol::decode_capabilities(bytes),
-        Kind::Attach => Ok((0, bytes)),
-        Kind::AttachWithInputMethod => Ok((erhu_protocol::SPC_IME, bytes)),
+        Kind::Resume => {
+            erhu_protocol::decode_resume(bytes).map(|(mask, id, request)| (mask, Some(id), request))
+        }
+        Kind::AttachWithCapabilities => erhu_protocol::decode_capabilities(bytes)
+            .and_then(|(mask, body)| Ok((mask, None, Attach::decode(body)?))),
+        Kind::Attach => Attach::decode(bytes).map(|req| (0, None, req)),
+        Kind::AttachWithInputMethod => {
+            Attach::decode(bytes).map(|req| (erhu_protocol::SPC_IME, None, req))
+        }
         _ => Err(std::io::Error::other("unexpected attach frame")),
-    }
-    .and_then(|(mask, body)| Ok((mask, Attach::decode(body)?)));
-    let (mask, request) = match handshake {
-        Ok((mask, request)) if bool::from(token.ct_eq(request.token)) => (mask, request),
+    };
+    let (mask, resume, request) = match handshake {
+        Ok((mask, resume, request)) if bool::from(token.ct_eq(request.token)) => {
+            (mask, resume, request)
+        }
         _ => {
             stream::send(&mut send, Kind::Error, b"attach rejected").await?;
             return finish(&mut send).await;
@@ -204,7 +211,15 @@ async fn handle(
         .rand_bytes(8)
         .tempdir_in(crate::files::runtime::directory()?)?;
     let status_socket = status.path().join("session");
-    let registration = match hub.register(status_socket.clone(), request.client, connection.clone())
+    let registration = match hub
+        .register(
+            status_socket.clone(),
+            &request,
+            connection.clone(),
+            mask,
+            resume,
+        )
+        .await
     {
         Ok(registration) => registration,
         Err(error) => {
@@ -259,12 +274,18 @@ async fn handle(
     } else {
         None
     };
-    if kind == Kind::AttachWithCapabilities {
+    if matches!(kind, Kind::AttachWithCapabilities | Kind::Resume) {
         let mut enabled = mask & erhu_protocol::SPC_IME;
         if native.is_some() {
             enabled |= erhu_protocol::NATIVE_STATUS;
         }
+        if registration.resume_id.is_some() {
+            enabled |= erhu_protocol::SESSION_RESUME;
+        }
         let mut payload = enabled.to_be_bytes().to_vec();
+        if let Some(id) = registration.resume_id {
+            payload.extend(id);
+        }
         payload.extend_from_slice(registration.id.as_bytes());
         stream::send(&mut send, Kind::ReadyWithCapabilities, &payload).await?;
     } else {
@@ -355,7 +376,10 @@ async fn receive_input(
                 .await;
                 replies.send(TakeoverReply { id, result }).await?;
             }
-            (Kind::Detach, []) => return Ok(()),
+            (Kind::Detach, []) => {
+                registration.disable_resume();
+                return Ok(());
+            }
             _ => bail!("unexpected client frame"),
         }
     }

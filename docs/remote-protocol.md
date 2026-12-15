@@ -6,7 +6,7 @@
 
 使用 QUIC 可靠字节流，默认 UDP 端口为 `28473`，TLS ALPN 为区分大小写的 ASCII `erhu/2`。客户端按连接使用的 DNS 名或 IP 校验证书 SAN，并验证可信 CA。应用认证使用 32 字节令牌。CLI 的令牌文件为 64 个十六进制字符，去除首尾空白后解码为原始字节。
 
-完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach`、`AttachWithInputMethod` 或 `AttachWithCapabilities` 连接终端，用 `ListSessions` 查询会话，用 `ClipboardUpload` / `ClipboardFileUpload` 上传剪贴板内容，或用 `Workspace` 请求项目文件和 Git 信息。附加终端后，服务端可在同一连接上主动打开额外的双向流，用于文件操作、网页预览或已协商的原生状态栏。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
+完成 TLS 握手后，客户端主动打开一条双向流，第一帧用 `Attach`、`AttachWithInputMethod` 或 `AttachWithCapabilities` 连接终端，用 `Resume` 恢复窗口，用 `ListSessions` 查询会话，用 `ClipboardUpload` / `ClipboardFileUpload` 上传剪贴板内容，或用 `Workspace` 请求项目文件和 Git 信息。附加终端后，服务端可在同一连接上主动打开额外的双向流，用于文件操作、网页预览或已协商的原生状态栏。客户端至少要允许一条服务端发起的双向流。Rust CLI 允许八条。服务端接受一条客户端发起的双向流。服务端空闲超时设为 30 秒，CLI 每 10 秒发送 QUIC 层保活。[Apple QUIC 保活](https://developer.apple.com/documentation/network/nwprotocolquic/metadata/keepalive)
 
 所有流使用相同帧头，其后紧跟 payload。
 
@@ -35,7 +35,8 @@
 | 13 | `Takeover` | 客户端 → 服务端 | 大端 UInt32 请求 ID，接大端 UInt16 列数和行数 |
 | 14 | `TakeoverResult` | 服务端 → 客户端 | 大端 UInt32 请求 ID、UInt8 状态、大端 UInt16 分离数量、可选 UTF-8 错误文字 |
 | 27 | `AttachWithCapabilities` | 客户端 → 服务端 | 大端 UInt32 请求能力位，后接 Attach payload |
-| 28 | `ReadyWithCapabilities` | 服务端 → 客户端 | 大端 UInt32 已启用能力位，后接 Ready payload |
+| 28 | `ReadyWithCapabilities` | 服务端 → 客户端 | 大端 UInt32 已启用能力位，启用 0x04 时附加 16 字节恢复标识，后接 Ready payload |
+| 33 | `Resume` | 客户端 → 服务端 | 大端 UInt32 请求能力位（必须包含 0x04）、16 字节恢复标识、无客户端名的 Attach payload |
 
 `Attach` 中会话名从偏移 36 开始。会话名可为零字节，代表默认会话 `main`。空会话名后可直接追加 `00` 和客户端名。非空会话名和可选客户端名各为 1～64 个 ASCII 字母、数字、连字符或下划线，首字符为字母或数字。无客户端名时省略整个后缀。客户端名在同一服务的在线连接中唯一。服务端未收到名字时分配 `client-N`。窗口维度各为 1～1000 个字符格。
 
@@ -73,6 +74,16 @@ Exit    07 00 00 00 04 00 00 00 00
 Swift 客户端在主线程处理该帧，只对当前拥有键盘焦点的终端应用输入源变更。保存和恢复都在客户端完成。对 AppKit 文本输入上下文可以使用输入源 ID 标识用户选中的输入法。终端渲染器继续只接收 `Output` 数据。 [Apple 输入源文档](https://developer.apple.com/documentation/appkit/nstextinputcontext/selectedkeyboardinputsource)
 
 命令行客户端可用 `erhu connect … --input-method-hook /绝对路径/ime-hook` 验证流程。Erhu 调用本机脚本，传入 `ascii ID` 或 `restore ID`。脚本保存本机输入源并负责切换。嵌入的 Zellij 使用默认启用的 OSC 8 功能，将 SPC 作用域路由到正确的客户端连接。若在 Zellij 配置关闭 OSC 8，客户端可以手动切换输入法。
+
+## 会话恢复
+
+Erhu 0.1.13 起支持会话恢复。初次连接用 `AttachWithCapabilities` 请求 `0x04`。若服务端在 `ReadyWithCapabilities` 中确认该位，客户端按窗口保存其后 16 个随机字节。每次成功恢复返回同一标识和新的连接名。该标识不能单独授权，每次请求仍须提供有效的 32 字节访问令牌。未协商此能力的连接断线后需手动接入。
+
+窗口切回前台时，仍可用的连接直接复用。若已断线，客户端向原服务端发送 `Resume`，指定上次所在的会话。服务端在启动 PTY 前串行检查在线客户端并登记连接。其他会话不阻止恢复。本窗口残留的旧连接会被清理，其他窗口的连接保持不变。
+
+- 同一会话存在其他在线 Erhu 远端客户端时，返回 `Error`（8）和 ASCII 文本 `session_busy`。
+- 恢复标识无效或与会话不匹配时，返回 `Error` 和 `resume_expired`。手动分离会撤销本窗口的标识，主动接管会撤销该会话中其他窗口的标识。服务进程仅在内存保留最近 256 个已断线窗口的记录，重启后失效。
+- 拒绝恢复或对端不识别该帧时，客户端不得静默降级为普通附加。用户点「重新连接」后可发送普通附加请求共享终端。
 
 ## 接管并重绘
 

@@ -224,6 +224,68 @@ async def check(binary, env, root, port, token):
         print("Custom layout kept terminal and IME, without opening a status stream.")
 
 
+async def check_resume(root, port, token, ca="cert.pem"):
+    cfg = QuicConfiguration(is_client=True, alpn_protocols=["erhu/2"])
+    cfg.load_verify_locations(str(root / ca))
+
+    @contextlib.asynccontextmanager
+    async def attempt(ticket=None, session=b"main", credential=token):
+        async with connect("127.0.0.1", port, configuration=cfg) as client:
+            reader, writer = await client.create_stream()
+            body = credential + struct.pack(">HH", 85, 22) + session
+            frame(writer, 27 if ticket is None else 33, struct.pack(">I", 4) + (ticket or b"") + body)
+            kind, reply = await receive(reader)
+            if kind == 8:
+                yield reply, None, None
+            else:
+                assert kind == 28 and reply[:4] == struct.pack(">I", 4) and len(reply) > 20
+                yield reply[4:20], reader, writer
+
+    async with attempt() as (first, stale, writer):
+        assert writer is not None
+        async with attempt() as (second, _, other):
+            assert other is not None and second != first  # Explicit joins remain allowed.
+            async with attempt(first) as (result, _, _):
+                assert result == b"session_busy", result
+            # The old path for the recovering window is retired. The second
+            # client must remain attached and able to resize its terminal.
+            await asyncio.wait_for(stale.read(), 4)
+            frame(other, 5, struct.pack(">HH", 110, 30))
+    async with attempt(first, credential=bytes(32)) as (result, _, _):
+        assert result == b"attach rejected", result
+    async with attempt(first, session=b"bare") as (result, _, _):
+        assert result == b"resume_expired", result
+    async with attempt(session=b"bare"):
+        async with attempt(first) as (result, _, _):
+            assert result == first, result
+    # Both windows were disconnected. Keep the winner connected until the
+    # other has received a decision, regardless of handshake order.
+    async with contextlib.AsyncExitStack() as stack:
+        a, b = await asyncio.gather(*(stack.enter_async_context(attempt(t)) for t in (first, second)))
+        assert sorted(w is not None for _, _, w in (a, b)) == [False, True]
+        assert b"session_busy" in (a[0], b[0])
+        winner, reader, writer = a if a[2] is not None else b
+        loser = second if winner == first else first
+        frame(writer, 13, struct.pack(">IHH", 1, 85, 22))
+        while True:
+            kind, reply = await receive(reader)
+            if kind == 14:
+                assert reply[:5] == struct.pack(">IB", 1, 0), reply
+                break
+    async with attempt(loser) as (result, _, _):
+        assert result == b"resume_expired", result
+    async with attempt(winner) as (result, _, _):
+        assert result == winner, result
+    async with attempt() as (retired, reader, writer):
+        frame(writer, 6, b"")
+        writer.write_eof()
+        while (await receive(reader))[0] != 7:
+            pass
+    async with attempt(retired) as (result, _, _):
+        assert result == b"resume_expired", result
+    print("Idle resume, explicit join, concurrent admission, takeover and detach passed.")
+
+
 async def main(binary, root):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ZELLIJ") and k != "TMUX"}
     env.update(TMPDIR=str(root), ZELLIJ_SOCKET_DIR=str(root / "socket"), XDG_CACHE_HOME=str(root / "cache"),
@@ -246,7 +308,9 @@ async def main(binary, root):
         async with asyncio.timeout(75):
             line = await server.stderr.readline()
             assert b"erhu service listening" in line, line
-            await check(binary, env, root, int(line.split(b":")[-1]), token)
+            port = int(line.split(b":")[-1])
+            await check(binary, env, root, port, token)
+            await check_resume(root, port, token)
     finally:
         server.terminate()
         await server.wait()

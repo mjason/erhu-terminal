@@ -14,6 +14,8 @@ pub const INPUT_METHOD_SCOPE_LEN: usize = 32;
 pub const INPUT_METHOD_MARKER: &str = "\x1b]8;;erhu-ime:";
 pub const NATIVE_STATUS: u32 = 1;
 pub const SPC_IME: u32 = 2;
+pub const SESSION_RESUME: u32 = 4;
+pub type ResumeId = [u8; 16];
 
 pub fn decode_capabilities(bytes: &[u8]) -> io::Result<(u32, &[u8])> {
     let (mask, body) = bytes
@@ -65,6 +67,7 @@ pub enum Kind {
     Takeover = 13,
     TakeoverResult = 14,
     Workspace = 32,
+    Resume = 33,
     ClipboardUpload = 25,
     ClipboardFileUpload = 26,
     AttachWithCapabilities = 27,
@@ -94,6 +97,7 @@ impl TryFrom<u8> for Kind {
             13 => Ok(Self::Takeover),
             14 => Ok(Self::TakeoverResult),
             32 => Ok(Self::Workspace),
+            33 => Ok(Self::Resume),
             25 => Ok(Self::ClipboardUpload),
             26 => Ok(Self::ClipboardFileUpload),
             27 => Ok(Self::AttachWithCapabilities),
@@ -249,6 +253,20 @@ pub struct Attach<'a> {
     pub client: Option<&'a str>,
 }
 
+/// Resume is a distinct first frame: an older peer must never treat it as
+/// permission for an unconditional attach.
+pub fn decode_resume(bytes: &[u8]) -> io::Result<(u32, ResumeId, Attach<'_>)> {
+    let (mask, body) = decode_capabilities(bytes)?;
+    let (id, rest) = body
+        .split_first_chunk::<16>()
+        .ok_or_else(|| invalid("missing resume ID"))?;
+    let request = Attach::decode(rest)?;
+    if mask & SESSION_RESUME == 0 || request.client.is_some() {
+        return Err(invalid("invalid resume request"));
+    }
+    Ok((mask, *id, request))
+}
+
 impl Attach<'_> {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         if !self.session.is_empty() {
@@ -323,6 +341,29 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_requires_an_id_capability_and_an_unnamed_attach() {
+        let mut bytes = 5u32.to_be_bytes().to_vec();
+        bytes.extend([3; 16]);
+        bytes.extend([42; TOKEN_LEN]);
+        bytes.extend([0, 80, 0, 24]);
+        bytes.extend(b"work");
+        assert_eq!(Kind::try_from(33).unwrap(), Kind::Resume);
+        let (mask, id, request) = decode_resume(&bytes).unwrap();
+        assert_eq!(mask, NATIVE_STATUS | SESSION_RESUME);
+        assert_eq!(id, [3; 16]);
+        assert_eq!(request.session, "work");
+        assert_eq!(request.token, &[42; TOKEN_LEN]);
+        for end in 0..56 {
+            assert!(decode_resume(&bytes[..end]).is_err());
+        }
+        bytes[3] = 1;
+        assert!(decode_resume(&bytes).is_err());
+        bytes[3] = 5;
+        bytes.extend(b"\0other");
+        assert!(decode_resume(&bytes).is_err());
+    }
 
     #[test]
     fn native_status_wire_vectors() {
