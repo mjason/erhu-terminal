@@ -130,7 +130,7 @@ Erhu 0.1.11 引入 `Workspace`（ID 32），该版本要求配置 `ERHU_WORKSPAC
 
 | op | 参数及返回值 |
 | --- | --- |
-| open | `cwd` 为终端当前绝对路径。指定 `client` 时可以留空，由服务端从该连接的活动窗格读取。返回含 `root`、`branch`、`git` 的 JSON 对象。`canManageFiles` 为 true 表示支持 create、copy、move。仅当 `canDelete` 为 true 时客户端可请求删除。后续请求以 `root` 作为 `cwd` |
+| open | `cwd` 为终端当前绝对路径。指定 `client` 时可以留空，由服务端从该连接的活动窗格读取。返回含 `root`、`branch`、`git` 的 JSON 对象。从 0.1.15 起，`canManageFiles` 为 true 表示支持 create、copy、move。仅当 `canDelete` 为 true 时客户端可请求删除。后续请求以 `root` 作为 `cwd` |
 | list、read | `path` 是相对路径。列目录返回 JSON 对象数组，每项包含 `name`、`dir`。从 0.1.14 起，Git 忽略的条目可附带 `ignored: true`，未提供时按普通条目展示。读取文件返回原始字节 |
 | save | 发送串联的原文与 UTF-8 新内容，按 `Data` 分帧并以空 `Done` 结束。`original` 为原文字节数。远端内容与原文不一致时拒绝写入 |
 | create | 新建空文件或空目录。`path` 是完整项目相对路径，父目录须存在。新建、复制、移动均须携带布尔值 `dir` 指定目录或普通文件，拒绝历史版本、项目根、路径中的 .git 和符号链接。目标已存在则失败，成功返回空 Done |
