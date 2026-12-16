@@ -184,8 +184,8 @@ iPhone 和 iPad 恢复已中断的连接时，服务端只在同一会话没有�
 
 如需限制工作区范围，可在启动 service 前将 `ERHU_WORKSPACE_ROOT` 设为可信目录的绝对路径。当前目录必须位于该范围内。如果仓库根目录在范围外，只浏览当前目录，不提供仓库差异。无法获取原生窗格目录时，仅允许使用显式配置的根目录。该选项不限制终端本身的权限。
 
-请使用受限的服务用户，并且只审阅可信项目。持有终端令牌的客户端可在工作区列出和读取文件、替换已有文本、运行 Git 查询并创建快照。使用系统 Git，项目配置和过滤器需可信。快照以临时索引和 Git 的 write-tree 实现，未忽略文件会进入对象库，正常的 Git 清理可能移除无引用的快照。保存采用原文校验和临时文件替换，无法锁住其他进程，文件所有者、扩展属性或硬链接关系可能变化。
+请使用受限的服务用户，并且只审阅可信项目。持有终端令牌的客户端可在工作区列出和读取文件、替换已有文本、新建、复制、移动、改名和永久删除文件和目录、运行 Git 查询并创建快照。使用系统 Git，项目配置和过滤器需可信。快照以临时索引和 Git 的 write-tree 实现，未忽略文件会进入对象库，正常的 Git 清理可能移除无引用的快照。保存采用原文校验和临时文件替换，无法锁住其他进程，文件所有者、扩展属性或硬链接关系可能变化。
 
 可选设置 `ERHU_PREVIEW_PORTS=3000,5173` 放行指定的本机 HTTP 开发端口。需要 curl，仅用于可信页面，勿放行内部管理端口。每个资源经独立的已认证 QUIC 连接请求，使用 GET，不跟随跳转。
 
-工作区请求使用首帧 32，正文为 32 字节令牌和 UTF-8 JSON。op 为 open、list、read、save、changes、diff、lastFile、snapshot 或 dev。cwd 为绝对目录，path 为仓库相对路径或开发页面路径，base 为 HEAD、last 或树对象 ID。save 后跟 DATA 帧和 DONE，original 指定原文占据的前缀字节数。响应为 DATA 帧后接 DONE，失败为 ERROR (22)。响应上限 16 MiB。
+工作区请求使用首帧 32，正文为 32 字节令牌和 UTF-8 JSON。op 为 open、list、read、save、create、copy、move、delete、changes、diff、lastFile、snapshot 或 dev。cwd 为绝对目录，path 为仓库相对路径或开发页面路径，base 为 HEAD、last 或树对象 ID。create、copy、move 和 delete 需要 dir 指定文件或目录，copy 和 move 的 destination 是包含新名称的项目相对路径，已有目标不会被覆盖。save 后跟 DATA 帧和 DONE，original 指定原文占据的前缀字节数。响应为 DATA 帧后接 DONE，失败为 ERROR (22)。响应上限 16 MiB。

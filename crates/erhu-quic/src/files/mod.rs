@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 pub use runtime::{install_commands, socket_path};
+pub(crate) use tree::{names, open_directory, relative, rename_exclusive, stage_copy};
 pub use wire::Action;
 
 #[derive(Default)]

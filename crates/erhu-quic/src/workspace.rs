@@ -1,3 +1,4 @@
+mod mutations;
 use crate::files::{broker::Hub, wire};
 use anyhow::{Context, Result, bail, ensure};
 use erhu_protocol::MAX_PAYLOAD;
@@ -29,6 +30,8 @@ struct Request {
     original: usize,
     port: u16,
     previous: String,
+    dir: Option<bool>,
+    destination: String,
 }
 
 // Workspace operations use separate QUIC connections. Only a live terminal
@@ -223,7 +226,7 @@ fn dispatch(
             Vec::new()
         };
         return Ok(serde_json::to_vec(
-            &json!({"root":project.root,"git":project.git,"branch":String::from_utf8_lossy(&branch).trim()}),
+            &json!({"canDelete":true,"canManageFiles":true,"root":project.root,"git":project.git,"branch":String::from_utf8_lossy(&branch).trim()}),
         )?);
     }
     if q.op == "list" {
@@ -331,7 +334,15 @@ fn ignored_entries(
         .collect())
 }
 
+// Walk each component with O_NOFOLLOW, including the canonical project path.
+// Keep the parent open so a renamed ancestor cannot redirect an unlink.
 fn run(cwd: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
+    if matches!(q.op.as_str(), "delete" | "create" | "copy" | "move") {
+        ensure!(q.base != "last", "不能更改历史版本");
+        let _lock = WRITER.lock().map_err(|_| anyhow::anyhow!("工作区忙"))?;
+        mutations::apply(cwd, &q)?;
+        return Ok(vec![]);
+    }
     if q.op == "dev" {
         let ports = std::env::var("ERHU_PREVIEW_PORTS").unwrap_or_default();
         ensure!(
@@ -481,6 +492,16 @@ fn run(cwd: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn delete(root: &Path, path: &str, dir: bool) -> Result<()> {
+        mutations::apply(
+            root,
+            &Request {
+                dir: Some(dir),
+                ..req("delete", path)
+            },
+        )
+    }
+
     fn req(op: &str, path: &str) -> Request {
         Request {
             op: op.into(),
@@ -583,6 +604,175 @@ mod tests {
         std::os::unix::fs::symlink(&base, &link)?;
         let panes = [Arc::new(Pane::new(link.clone()))];
         assert!(resolve(&panes, Some(&limit), &at("open", &link)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deletes_files_and_nonempty_folders_only_in_the_active_project() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().canonicalize()?;
+        let panes = [Arc::new(Pane::new(root.clone()))];
+        let open: serde_json::Value =
+            serde_json::from_slice(&dispatch(&panes, None, at("open", &root), vec![])?)?;
+        assert_eq!(open["canDelete"], true);
+        assert_eq!(open["canManageFiles"], true);
+        let remove = |path: &str, dir| {
+            dispatch(
+                &panes,
+                None,
+                Request {
+                    path: path.into(),
+                    dir: Some(dir),
+                    ..at("delete", &root)
+                },
+                vec![],
+            )
+        };
+        fs::create_dir_all(root.join("目录 A/sub"))?;
+        fs::write(root.join("目录 A/sub/file"), "data")?;
+        fs::write(root.join("keep"), "keep")?;
+        std::os::unix::fs::symlink(&root, root.join("目录 A/link"))?;
+        assert!(remove("目录 A", false).is_err());
+        assert!(remove("keep", true).is_err());
+        assert!(remove("目录 A/link/keep", false).is_err());
+        assert!(remove("目录 A/link", false).is_err());
+        assert!(remove("目录 A", true)?.is_empty());
+        assert!(!root.join("目录 A").exists());
+        assert_eq!(fs::read(root.join("keep"))?, b"keep");
+        assert!(remove("keep", false)?.is_empty());
+        assert!(!root.join("keep").exists());
+        assert!(remove("keep", false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn delete_protects_roots_and_nested_repositories() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().canonicalize()?;
+        fs::create_dir_all(root.join("folder/sub"))?;
+        fs::write(root.join("folder/a"), "keep")?;
+        fs::write(root.join("folder/sub/.git"), "keep")?;
+        for path in [
+            "",
+            ".",
+            "./",
+            "..",
+            "/",
+            "folder/..",
+            "folder/.",
+            "folder//sub",
+            "folder",
+            "folder/sub/.git",
+            "folder/sub/.GIT",
+        ] {
+            assert!(delete(&root, path, true).is_err(), "{path}");
+        }
+        assert!(delete(&root, "folder/sub/.git", false).is_err());
+        assert!(run(&root, req("delete", "folder/a"), vec![]).is_err());
+        let request = Request {
+            dir: Some(false),
+            base: "last".into(),
+            ..req("delete", "folder/a")
+        };
+        assert!(run(&root, request, vec![]).is_err());
+        assert!(root.join("folder/a").exists());
+        assert!(root.join("folder/sub/.git").exists());
+        Ok(())
+    }
+
+    fn mutate(root: &Path, op: &str, path: &str, dir: bool, destination: &str) -> Result<()> {
+        let q = Request {
+            dir: Some(dir),
+            destination: destination.into(),
+            ..req(op, path)
+        };
+        assert!(run(root, q, vec![])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn creates_copies_and_moves_files_and_directories() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let t = tempfile::tempdir()?;
+        let root = t.path().canonicalize()?;
+        let change = |op, path, dir, dest| mutate(&root, op, path, dir, dest);
+        change("create", "目录 A", true, "")?;
+        change("create", "目录 A/.script", false, "")?;
+        let script = root.join("目录 A/.script");
+        assert_eq!(fs::metadata(&script)?.len(), 0);
+        fs::write(&script, [0, 128, 255])?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        change("create", "目录 A/empty", true, "")?;
+        symlink(".script", root.join("目录 A/link"))?;
+        change("copy", "目录 A", true, "副本")?;
+        assert!(root.join("副本/empty").is_dir());
+        assert_eq!(fs::read_link(root.join("副本/link"))?, Path::new(".script"));
+        assert_ne!(
+            fs::metadata(root.join("副本/.script"))?
+                .permissions()
+                .mode()
+                & 0o100,
+            0
+        );
+        change("move", "副本/.script", false, "renamed")?;
+        change("copy", "renamed", false, "副本/new")?;
+        change("move", "副本", true, "目录 A/sub")?;
+        assert!(!root.join("副本").exists());
+        assert!(!root.join("目录 A/sub/.script").exists());
+        fs::write(&script, b"changed")?;
+        assert_eq!(fs::read(root.join("目录 A/sub/new"))?, [0, 128, 255]);
+        assert_eq!(fs::read(root.join("renamed"))?, [0, 128, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn file_management_never_overwrites_or_follows_links() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().canonicalize()?;
+        fs::create_dir_all(root.join("src/nested"))?;
+        fs::write(root.join("src/file"), b"source")?;
+        fs::write(root.join("taken"), b"keep")?;
+        std::os::unix::fs::symlink("src/nested", root.join("alias"))?;
+        for op in ["copy", "move"] {
+            for target in [
+                "",
+                "taken",
+                "src/file",
+                "../outside",
+                ".GiT/new",
+                "/tmp/absolute",
+                "alias/new",
+            ] {
+                assert!(mutate(&root, op, "src/file", false, target).is_err());
+            }
+            for target in ["src", "src/nested/self", "alias/self"] {
+                assert!(mutate(&root, op, "src", true, target).is_err());
+            }
+            assert!(mutate(&root, op, "src/file", true, "new").is_err());
+            assert!(mutate(&root, op, "alias", true, "new").is_err());
+            assert!(mutate(&root, op, "alias/new", false, "new").is_err());
+        }
+        for target in ["", "taken", "../outside", "alias/name", ".git", "a//b"] {
+            assert!(mutate(&root, "create", target, false, "").is_err());
+        }
+        for op in ["create", "copy", "move"] {
+            assert!(run(&root, req(op, "src/file"), vec![]).is_err());
+            let last = Request {
+                base: "last".into(),
+                dir: Some(false),
+                destination: "new".into(),
+                ..req(op, "src/file")
+            };
+            assert!(run(&root, last, vec![]).is_err());
+        }
+        fs::create_dir(root.join("src/nested/.git"))?;
+        for op in ["copy", "move"] {
+            assert!(mutate(&root, op, "src", true, "new").is_err());
+        }
+        assert!(!root.join("new").exists());
+        assert_eq!(fs::read_dir(&root)?.count(), 3);
+        assert_eq!(fs::read(root.join("src/file"))?, b"source");
+        assert_eq!(fs::read(root.join("taken"))?, b"keep");
         Ok(())
     }
 

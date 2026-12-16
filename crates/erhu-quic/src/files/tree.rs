@@ -132,7 +132,7 @@ pub(super) fn open_anchor(path: &Path) -> Result<File> {
     Ok(open(path, directory_handle_flags(), Mode::empty())?.into())
 }
 
-fn open_directory(parent: impl AsFd, leaf: &OsStr) -> Result<File> {
+pub(crate) fn open_directory(parent: impl AsFd, leaf: &OsStr) -> Result<File> {
     Ok(openat(
         parent,
         leaf,
@@ -142,7 +142,7 @@ fn open_directory(parent: impl AsFd, leaf: &OsStr) -> Result<File> {
     .into())
 }
 
-fn names(directory: &File) -> Result<Vec<OsString>> {
+pub(crate) fn names(directory: &File) -> Result<Vec<OsString>> {
     let mut dir = Dir::from_fd(directory.try_clone()?.into())?;
     let mut names = Vec::new();
     for entry in dir.iter() {
@@ -311,39 +311,39 @@ fn remove_entries(directory: &File) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn install_without_overwrite(source: &File, destination: &File, name: &OsStr) -> Result<()> {
-    use nix::fcntl::{RenameFlags, renameat2};
-    Ok(renameat2(
-        source,
-        "payload",
-        destination,
-        name,
-        RenameFlags::RENAME_NOREPLACE,
-    )?)
+pub(crate) fn stage_copy(
+    parent: File,
+    name: &OsStr,
+    build: impl FnOnce(&File, &OsStr) -> Result<()>,
+) -> Result<()> {
+    let stage = Staging::new(parent)?;
+    build(&stage.directory, OsStr::new("payload"))?;
+    install_without_overwrite(&stage.directory, &stage.parent, name)
 }
 
-#[cfg(target_os = "macos")]
-fn install_without_overwrite(source: &File, destination: &File, name: &OsStr) -> Result<()> {
-    use std::ffi::CString;
-    use std::os::fd::AsRawFd;
-    let dst = CString::new(name.as_bytes())?;
-    let rc = unsafe {
-        nix::libc::renameatx_np(
-            source.as_raw_fd(),
-            c"payload".as_ptr(),
-            destination.as_raw_fd(),
-            dst.as_ptr(),
-            nix::libc::RENAME_EXCL,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn rename_exclusive(
+    source: &File,
+    old: &OsStr,
+    destination: &File,
+    name: &OsStr,
+) -> Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    renameat_with(source, old, destination, name, RenameFlags::NOREPLACE)?;
     Ok(())
 }
 
-#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn rename_exclusive(_: &File, _: &OsStr, _: &File, _: &OsStr) -> Result<()> {
+    bail!("当前平台不支持安全移动")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn install_without_overwrite(source: &File, destination: &File, name: &OsStr) -> Result<()> {
+    rename_exclusive(source, OsStr::new("payload"), destination, name)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn install_without_overwrite(source: &File, destination: &File, name: &OsStr) -> Result<()> {
     Ok(nix::unistd::linkat(
         source,

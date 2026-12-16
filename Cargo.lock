@@ -908,6 +908,7 @@ dependencies = [
  "nix 0.32.0",
  "percent-encoding",
  "quinn",
+ "rustix 1.1.6",
  "rustls",
  "serde",
  "serde_json",
