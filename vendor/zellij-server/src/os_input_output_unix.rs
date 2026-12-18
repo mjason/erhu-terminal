@@ -213,6 +213,19 @@ fn handle_openpty(
         )
     };
 
+    // Codex and similar TUIs use SSH_TTY as a remote-terminal hint to send
+    // OSC 52 even if writing the server's desktop clipboard succeeded.
+    // Resolve the pane's own PTY here, before fork, never the attach PTY.
+    let remote_tty = if std::env::var_os(erhu_protocol::REMOTE_CLIPBOARD_ENV).as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+        && !pane_env.contains_key("SSH_TTY")
+        && std::env::var_os("SSH_TTY").is_none()
+    {
+        unistd::ttyname(&open_pty_res.slave).ok()
+    } else {
+        None
+    };
+
     // primary side of pty and child fd
     let pid_primary = open_pty_res.master.into_raw_fd();
     let pid_secondary = open_pty_res.slave.into_raw_fd();
@@ -228,6 +241,10 @@ fn handle_openpty(
     let mut child = unsafe {
         let cmd = cmd.clone();
         let command = &mut Command::new(cmd.command);
+        if let Some(tty) = remote_tty {
+            command.env("SSH_TTY", tty);
+        }
+        command.env_remove(erhu_protocol::REMOTE_CLIPBOARD_ENV);
         if let Some(current_dir) = cmd.cwd {
             if current_dir.exists() && current_dir.is_dir() {
                 command.current_dir(current_dir);

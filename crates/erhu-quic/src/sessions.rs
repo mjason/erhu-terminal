@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use erhu_protocol::{MAIN_SESSION, validate_name};
+use erhu_protocol::{MAIN_SESSION, REMOTE_CLIPBOARD_ENV, validate_name};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::time::{interval, timeout};
@@ -28,18 +28,28 @@ pub async fn list(running: RunningSessions) -> Result<SessionList> {
     })
 }
 
+/// Both the detached main server and sessions created via a remote attach
+/// need the same environment before their first pane starts.
+pub(crate) fn remote_command(executable: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .env("TERM", TERMINAL_TYPE)
+        .env_remove("ZELLIJ")
+        .env_remove("ZELLIJ_SESSION_NAME")
+        .env_remove("ZELLIJ_PANE_ID");
+    if std::env::var_os(REMOTE_CLIPBOARD_ENV).is_none() {
+        command.env(REMOTE_CLIPBOARD_ENV, "1");
+    }
+    command
+}
+
 pub async fn ensure_main(executable: &Path, running: RunningSessions) -> Result<()> {
     if main_running(running).await? {
         return Ok(());
     }
-    let mut command = Command::new(executable);
+    let mut command = remote_command(executable);
     command
         .args(["attach", "--create-background", MAIN_SESSION])
-        // The session server inherits the launcher environment before any client attaches.
-        .env("TERM", TERMINAL_TYPE)
-        .env_remove("ZELLIJ")
-        .env_remove("ZELLIJ_SESSION_NAME")
-        .env_remove("ZELLIJ_PANE_ID")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let output = timeout(Duration::from_secs(10), command.output())

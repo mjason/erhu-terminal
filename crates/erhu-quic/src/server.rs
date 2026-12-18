@@ -11,14 +11,12 @@ use erhu_protocol::{
 use erhu_tty::{TerminalIo, spawn_pty};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use subtle::ConstantTimeEq;
-use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::{
-    TERMINAL_TYPE,
     files::{
         broker::{Hub, Registration},
         clipboard::ClipboardUploads,
@@ -227,20 +225,16 @@ async fn handle(
             return finish(&mut send).await;
         }
     };
-    let mut command = Command::new(executable);
+    let mut command = sessions::remote_command(executable);
     let bridge_name = status.path().file_name().context("missing bridge name")?;
     command
         .args(["attach", request.session])
-        .env("TERM", TERMINAL_TYPE)
         .env(
             "TERM_PROGRAM",
             erhu_protocol::preview_origin::TERMINAL_PROGRAM,
         )
         .env("TERM_PROGRAM_VERSION", bridge_name)
-        .env(crate::session_status::SOCKET_ENV, status_socket)
-        .env_remove("ZELLIJ")
-        .env_remove("ZELLIJ_SESSION_NAME")
-        .env_remove("ZELLIJ_PANE_ID");
+        .env(crate::session_status::SOCKET_ENV, status_socket);
     let listener = if mask & erhu_protocol::NATIVE_STATUS != 0 {
         match tokio::net::UnixListener::bind(status.path().join("native")) {
             Ok(listener) => {

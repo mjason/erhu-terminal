@@ -30,7 +30,7 @@ def wait(get, timeout=20):
 
 def smoke(binary, root):
     env = {key: value for key, value in os.environ.items()
-           if key != "TMUX" and not key.startswith("ZELLIJ")}
+           if key not in {"TMUX", "SSH_TTY", "ERHU_REMOTE_CLIPBOARD"} and not key.startswith("ZELLIJ")}
     env.update(ZELLIJ_SOCKET_DIR=str(root / "socket"), XDG_CACHE_HOME=str(root / "cache"),
                XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"),
                SHELL=os.environ.get("ERHU_TEST_SHELL", shutil.which("zsh") or "/bin/bash"),
@@ -166,6 +166,11 @@ def smoke(binary, root):
         shell(r"""printf 'ERHU_TERM=%s\n' "$TERM" """, "default")
         reported_term = wait(lambda: re.search(r"^ERHU_TERM=(.*)$", capture("default"), re.MULTILINE))
         assert reported_term[1] == "xterm-256color", reported_term[0]
+        # Simulate a TUI that only forwards copies when it detects a remote PTY.
+        # The detached tmux server consumes OSC 52 in its private paste buffer.
+        tmux("set-option", "-s", "set-clipboard", "on")
+        shell(r"""[ "$SSH_TTY" = "$(tty)" ] && printf '\033]52;c;L3RtcC9hIGIucGRm\007'""", "default")
+        wait(lambda: tmux("show-buffer", check=False) == "/tmp/a b.pdf")
         shell(r"clear && printf 'ERHU_CLEAR_OK\n'", "default")
         wait(lambda: re.search(r"^ERHU_CLEAR_OK$", capture("default"), re.MULTILINE))
         shell(r"""IFS= read -r text; printf 'ERHU_INPUT=%s\n' "$text" """, "default")
@@ -194,6 +199,8 @@ def smoke(binary, root):
         tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", "host", str(binary),
              "--config", str(cfg), "attach", "--create", "files-smoke")
         shown("host", "Ctrl-D")
+        shell(r"""[ -z "$SSH_TTY" ] && printf 'LOCAL_TTY_OK\n'""")
+        wait(lambda: re.search(r"^LOCAL_TTY_OK$", capture("host"), re.MULTILINE))
         shell("command -v erhu-get")
         shown("host", "/erhu-get")
         tmux("send-keys", "-t", "host", "-l", "erhu-get site/ind")

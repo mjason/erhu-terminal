@@ -93,6 +93,14 @@ journalctl --user -u erhu.service -f
 
 升级已有部署时，`service.env` 中的 `ERHU_LISTEN` 会覆盖新默认值。迁移端口时同步更新防火墙规则和客户端的 `--port`。新版客户端省略 `--port` 时使用 `28473`。
 
+## 远程剪贴板
+
+服务创建的会话默认使用 `ERHU_REMOTE_CLIPBOARD=1`。若窗格没有预设 `SSH_TTY`，Erhu 会将它设为该窗格的伪终端路径，供依赖此变量的程序识别远程终端。连接仍使用 QUIC。已有的 `SSH_TTY`、`SSH_CONNECTION`、`DISPLAY` 和 `WAYLAND_DISPLAY` 保持原值。
+
+如果其他工具因此改变了行为，可以在 `service.env` 中加入 `ERHU_REMOTE_CLIPBOARD=0`。这只关闭自动设置 `SSH_TTY` 的行为，程序主动发送的 OSC 52 仍会转发。
+
+设置在服务创建会话时生效。重新连接不会改变已运行的 shell 或 Codex 进程。使用随附的 systemd 单元时，重启会结束服务创建的会话，请先保存工作。
+
 ## 创建会话并连接
 
 服务会创建并维护 `main`。客户端带着可信的 `ca.pem` 和权限为 `0600` 的 `token` 直接连接。

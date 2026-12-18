@@ -10,6 +10,7 @@ pub const MAX_PAYLOAD: usize = 16 * 1024;
 pub const TOKEN_LEN: usize = 32;
 pub const HEADER_LEN: usize = 5;
 pub const MAIN_SESSION: &str = "main";
+pub const REMOTE_CLIPBOARD_ENV: &str = "ERHU_REMOTE_CLIPBOARD";
 pub const INPUT_METHOD_SCOPE_LEN: usize = 32;
 pub const INPUT_METHOD_MARKER: &str = "\x1b]8;;erhu-ime:";
 pub const NATIVE_STATUS: u32 = 1;
