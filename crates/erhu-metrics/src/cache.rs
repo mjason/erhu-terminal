@@ -105,26 +105,63 @@ fn publish(dir: &Path, snapshot: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-pub fn read() -> Option<Snapshot> {
-    let text = fs::read_to_string(path().join("snapshot")).ok()?;
-    let mut parts = text.splitn(3, '\n');
-    if !is_fresh(parts.next()?) {
-        return None;
-    }
-    parts.next()?;
-    serde_json::from_str(parts.next()?).ok()
-}
-
-/// The same bounded host summary displayed by the embedded status bar.
-pub fn status_summary() -> Option<String> {
+fn open_snapshot() -> Option<fs::File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(directory().ok()?.join("snapshot"))
         .ok()?;
-    if !file.metadata().ok()?.is_file() {
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+fn sample() -> Option<(u64, Snapshot)> {
+    let mut text = String::new();
+    open_snapshot()?
+        .take(256 * 1024)
+        .read_to_string(&mut text)
+        .ok()?;
+    let mut parts = text.splitn(3, '\n');
+    let sampled = parts.next()?;
+    if !is_fresh(sampled) {
         return None;
     }
+    parts.next()?;
+    Some((
+        sampled.parse().ok()?,
+        serde_json::from_str(parts.next()?).ok()?,
+    ))
+}
+
+pub fn read() -> Option<Snapshot> {
+    sample().map(|(_, snapshot)| snapshot)
+}
+
+/// Re-serialize typed fields only. Never forward arbitrary cache contents.
+pub fn status_detail(limit: usize) -> Option<Vec<u8>> {
+    let (sampled, snapshot) = sample()?;
+    encode_detail(sampled, snapshot, limit)
+}
+
+fn encode_detail(sampled: u64, snapshot: Snapshot, limit: usize) -> Option<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Detail {
+        sampled: u64,
+        #[serde(flatten)]
+        snapshot: Snapshot,
+    }
+    let mut detail = Detail { sampled, snapshot };
+    let mut bytes = serde_json::to_vec(&detail).ok()?;
+    // Preserve totals and device details on very large hosts.
+    if bytes.len() > limit {
+        detail.snapshot.cores.clear();
+        bytes = serde_json::to_vec(&detail).ok()?;
+    }
+    (bytes.len() <= limit).then_some(bytes)
+}
+
+/// The same bounded host summary displayed by the embedded status bar.
+pub fn status_summary() -> Option<String> {
+    let file = open_snapshot()?;
     let mut lines = BufReader::new(file.take(256)).lines();
     if !is_fresh(&lines.next()?.ok()?) {
         return None;
@@ -150,4 +187,32 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_detail_omits_only_cores_or_fails_closed() {
+        let snapshot = || Snapshot {
+            cpu: Some(42),
+            cores: (0..4096).map(|id| (id, Some(75))).collect(),
+            gpus: vec![crate::Gpu {
+                name: "GB10".into(),
+                utilization: Some(81),
+                memory: None,
+                unified_memory: true,
+            }],
+            ..Snapshot::default()
+        };
+        let bytes = encode_detail(123, snapshot(), 16384 - 4).unwrap();
+        let detail: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(detail["sampled"], 123);
+        assert_eq!(detail["cpu"], 42);
+        assert_eq!(detail["cores"], serde_json::json!([]));
+        assert_eq!(detail["gpus"][0]["utilization"], 81);
+        assert!(encode_detail(123, snapshot(), bytes.len()).is_some());
+        assert!(encode_detail(123, snapshot(), bytes.len() - 1).is_none());
+    }
 }

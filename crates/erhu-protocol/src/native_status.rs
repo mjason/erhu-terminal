@@ -45,6 +45,8 @@ pub struct View {
     pub session: String,
     pub active_tab_id: u64,
     pub bar_row: Option<usize>,
+    #[serde(default)]
+    pub spc_pane: Option<u32>,
     pub tabs: Vec<Tab>,
 }
 
@@ -57,5 +59,14 @@ pub enum LocalEvent {
 #[derive(Serialize, Deserialize)]
 pub enum LocalCommand {
     Enable,
-    Select { id: u32, tab: u64 },
+    Select {
+        id: u32,
+        tab: u64,
+    },
+    Spc {
+        id: u32,
+        tab: u64,
+        pane: u32,
+        path: String,
+    },
 }

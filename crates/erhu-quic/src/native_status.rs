@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use erhu_protocol::native_status::{LocalCommand, LocalEvent, View};
-use erhu_protocol::{Kind, MAX_PAYLOAD, SelectTab};
+use erhu_protocol::{Kind, MAX_PAYLOAD, NATIVE_METRICS, NATIVE_SPC, SelectTab};
 use quinn::{Connection, RecvStream, SendStream};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -52,17 +52,24 @@ impl Channel {
         timeout(Duration::from_secs(6), async {
             let (socket, _) = listener.accept().await?;
             let mut source = Source::new(socket);
+            let mut layout_deadline = None;
             loop {
-                let line = source
-                    .lines
-                    .next_line()
-                    .await?
-                    .context("status source closed")?;
+                let line = match layout_deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, source.lines.next_line())
+                        .await
+                        .context("current layout uses the embedded bar")??,
+                    None => source.lines.next_line().await?,
+                }
+                .context("status source closed")?;
                 if let LocalEvent::View(first) = serde_json::from_str(&line)? {
-                    ensure!(
-                        first.bar_row.is_some(),
-                        "current layout uses the embedded bar"
-                    );
+                    // On a cold start the first frame can precede the status plugin.
+                    // Bound the grace period for custom layouts with no native bar.
+                    if first.bar_row.is_none() {
+                        layout_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + Duration::from_millis(350)
+                        });
+                        continue;
+                    }
                     let (send, recv) = connection.open_bi().await?;
                     stream::prioritize_interactive(&send)?;
                     source.command(LocalCommand::Enable).await?;
@@ -79,7 +86,7 @@ impl Channel {
         .await?
     }
 
-    pub async fn run(self, registration: &Registration) -> Result<()> {
+    pub async fn run(self, registration: &Registration, capabilities: u32) -> Result<()> {
         let Self {
             listener,
             source,
@@ -89,19 +96,66 @@ impl Channel {
         } = self;
         let (requests, input) = mpsc::channel(8);
         tokio::select! {
-            result = read_requests(&mut recv, requests) => result,
-            result = relay(listener, source, first, &mut send, input, registration) => result,
+            result = read_requests(&mut recv, requests, capabilities) => result,
+            result = relay(listener, source, first, &mut send, input, registration, capabilities & NATIVE_SPC != 0) => result,
         }
     }
 }
 
+struct Request {
+    target: SelectTab,
+    spc: Option<(u32, String)>,
+}
+
+impl Request {
+    fn decode(kind: Kind, body: &[u8], spc: bool) -> Result<Self> {
+        match kind {
+            Kind::SelectTab => Ok(Self {
+                target: SelectTab::decode(body)?,
+                spc: None,
+            }),
+            Kind::SpcAction if spc && (25..=27).contains(&body.len()) => {
+                let target = SelectTab::decode(&body[..20])?;
+                let pane = u32::from_be_bytes(body[20..24].try_into()?);
+                let path = std::str::from_utf8(&body[24..])?;
+                ensure!(erhu_protocol::spc::is_leaf(path), "invalid SPC action");
+                Ok(Self {
+                    target,
+                    spc: Some((pane, path.to_owned())),
+                })
+            }
+            _ => anyhow::bail!("unexpected status command"),
+        }
+    }
+}
+
+enum StatusInput {
+    Command(Request),
+    Monitor(u32),
+}
+
+impl StatusInput {
+    fn decode(kind: Kind, body: &[u8], capabilities: u32) -> Result<Self> {
+        if kind == Kind::MetricsSubscription {
+            ensure!(capabilities & NATIVE_METRICS != 0, "monitor not negotiated");
+            return Ok(Self::Monitor(u32::from_be_bytes(body.try_into()?)));
+        }
+        Request::decode(kind, body, capabilities & NATIVE_SPC != 0).map(Self::Command)
+    }
+}
+
 // A partial QUIC frame must survive unrelated layout and source changes.
-async fn read_requests(recv: &mut RecvStream, requests: mpsc::Sender<SelectTab>) -> Result<()> {
+async fn read_requests(
+    recv: &mut RecvStream,
+    requests: mpsc::Sender<StatusInput>,
+    capabilities: u32,
+) -> Result<()> {
     let mut buffer = [0; MAX_PAYLOAD];
     loop {
         let (kind, body) = stream::receive(recv, &mut buffer).await?;
-        ensure!(kind == Kind::SelectTab, "unexpected status command");
-        requests.send(SelectTab::decode(body)?).await?;
+        requests
+            .send(StatusInput::decode(kind, body, capabilities)?)
+            .await?;
     }
 }
 
@@ -110,8 +164,9 @@ async fn relay(
     source: Source,
     first: View,
     send: &mut SendStream,
-    mut input: mpsc::Receiver<SelectTab>,
+    mut input: mpsc::Receiver<StatusInput>,
     registration: &Registration,
+    spc: bool,
 ) -> Result<()> {
     let mut source = Some(source);
     let mut epoch = 1u64;
@@ -124,17 +179,21 @@ async fn relay(
     );
     metrics_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     registration.set_workspace(Some(&first));
-    send_view(send, epoch, revision, &first, metrics.as_deref()).await?;
+    send_view(send, epoch, revision, &first, metrics.as_deref(), spc).await?;
+    let mut subscription = 0u32;
     let mut current = Some(first);
     loop {
         tokio::select! {
             _ = metrics_poll.tick() => {
+                if subscription != 0 {
+                    send_sample(send, subscription).await?;
+                }
                 let latest = erhu_metrics::status_summary();
                 if latest != metrics {
                     metrics = latest;
                     if let Some(view) = &current {
                         revision += 1;
-                        send_view(send, epoch, revision, view, metrics.as_deref()).await?;
+                        send_view(send, epoch, revision, view, metrics.as_deref(), spc).await?;
                     }
                 }
             }
@@ -151,7 +210,7 @@ async fn relay(
                 } else {
                     source = None;
                     revision += 1;
-                    send_parts(send, epoch, revision, "", None, None, None, &[]).await?;
+                    send_parts(send, epoch, revision, "", None, None, None, None, &[]).await?;
                 }
             }
             line = async {source.as_mut().unwrap().lines.next_line().await}, if source.is_some() => {
@@ -162,24 +221,38 @@ async fn relay(
                     for id in pending.drain() { result(send, id, "stale_session").await?; }
                     // Remove the previous overlay while Zellij is between sessions.
                     revision += 1;
-                    send_parts(send, epoch, revision, "", None, None, None, &[]).await?;
+                    send_parts(send, epoch, revision, "", None, None, None, None, &[]).await?;
                     continue;
                 };
                 match serde_json::from_str(&line)? {
                     LocalEvent::View(view) => {
                         registration.set_workspace(Some(&view));
                         revision += 1;
-                        send_view(send, epoch, revision, &view, metrics.as_deref()).await?;
+                        send_view(send, epoch, revision, &view, metrics.as_deref(), spc).await?;
                         current = Some(view);
                     }
                     LocalEvent::Result {id, status} if pending.remove(&id) => result(send, id, &status).await?,
                     LocalEvent::Result {..} => {}
                 }
             }
-            Some(req) = input.recv() => {
+            Some(message) = input.recv() => {
+                let Request { target: req, spc: action } = match message {
+                    StatusInput::Monitor(id) => {
+                        if id != 0 && id != subscription {
+                            send_sample(send, id).await?;
+                        }
+                        subscription = id;
+                        continue;
+                    }
+                    StatusInput::Command(request) => request,
+                };
                 if let Some(src) = source.as_mut().filter(|_| req.epoch == epoch && revision > 0) {
                     ensure!(pending.len() < 16 && pending.insert(req.request_id), "too many or duplicate pending status requests");
-                    if src.command(LocalCommand::Select {id: req.request_id, tab: req.tab_id}).await.is_err() {
+                    let command = match action {
+                        Some((pane, path)) => LocalCommand::Spc {id: req.request_id, tab: req.tab_id, pane, path},
+                        None => LocalCommand::Select {id: req.request_id, tab: req.tab_id},
+                    };
+                    if src.command(command).await.is_err() {
                         pending.remove(&req.request_id);
                         result(send, req.request_id, "stale_session").await?;
                     }
@@ -189,6 +262,15 @@ async fn relay(
             }
         }
     }
+}
+
+async fn send_sample(send: &mut SendStream, subscription: u32) -> Result<()> {
+    let mut payload = subscription.to_be_bytes().to_vec();
+    if let Some(detail) = erhu_metrics::status_detail(MAX_PAYLOAD - payload.len()) {
+        payload.extend(detail);
+    }
+    // An ID without a sample explicitly clears stale readings.
+    stream::send(send, Kind::MetricsSample, &payload).await
 }
 
 async fn result(send: &mut SendStream, id: u32, status: &str) -> Result<()> {
@@ -202,6 +284,7 @@ async fn send_view(
     revision: u64,
     view: &View,
     metrics: Option<&str>,
+    spc: bool,
 ) -> Result<()> {
     send_parts(
         send,
@@ -211,6 +294,7 @@ async fn send_view(
         Some(view.active_tab_id),
         view.bar_row,
         metrics,
+        view.spc_pane.filter(|_| spc),
         &view.tabs,
     )
     .await
@@ -224,6 +308,7 @@ async fn send_parts(
     active: Option<u64>,
     row: Option<usize>,
     metrics: Option<&str>,
+    spc_pane: Option<u32>,
     tabs: &[erhu_protocol::native_status::Tab],
 ) -> Result<()> {
     // Leave room for escaped titles, session metadata and two 4096-byte paths.
@@ -256,11 +341,71 @@ async fn send_parts(
                 tab
             })
             .collect();
-        let bytes = serde_json::to_vec(&json!({
+        let mut snapshot = json!({
             "epoch":epoch.to_string(), "revision":revision.to_string(), "session":session.chars().take(256).collect::<String>(),
             "activeTabId":active.map(|id| id.to_string()), "barRow":row, "metrics":metrics, "tabs":tabs, "part":part, "parts":parts
-        }))?;
-        stream::send(send, Kind::StatusSnapshot, &bytes).await?;
+        });
+        if part == 0
+            && let Some(pane) = spc_pane
+        {
+            snapshot["spcPane"] = json!(pane);
+            snapshot["spc"] = json!(
+                erhu_protocol::spc::ITEMS
+                    .iter()
+                    .map(|(path, _)| *path)
+                    .collect::<Vec<_>>()
+            );
+        }
+        stream::send(send, Kind::StatusSnapshot, &serde_json::to_vec(&snapshot)?).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_requires_negotiation_and_an_exact_id() {
+        let kind = Kind::MetricsSubscription;
+        for id in [0u32, 1, u32::MAX] {
+            let bytes = id.to_be_bytes();
+            assert!(
+                matches!(StatusInput::decode(kind, &bytes, NATIVE_METRICS), Ok(StatusInput::Monitor(value)) if value == id)
+            );
+            assert!(StatusInput::decode(kind, &bytes, NATIVE_SPC).is_err());
+        }
+        for len in [0, 1, 3, 5] {
+            assert!(StatusInput::decode(kind, &vec![0; len], NATIVE_METRICS).is_err());
+        }
+    }
+
+    #[test]
+    fn spc_requires_negotiation_and_a_single_known_leaf() {
+        let mut body = [
+            7u32.to_be_bytes().as_slice(),
+            &8u64.to_be_bytes(),
+            &9u64.to_be_bytes(),
+            &10u32.to_be_bytes(),
+        ]
+        .concat();
+        body.extend_from_slice(b"wmh");
+        let request = Request::decode(Kind::SpcAction, &body, true).unwrap();
+        assert_eq!(
+            request.target,
+            SelectTab {
+                request_id: 7,
+                epoch: 8,
+                tab_id: 9
+            }
+        );
+        assert_eq!(request.spc, Some((10, "wmh".into())));
+        assert!(Request::decode(Kind::SpcAction, &body, false).is_err());
+        assert!(Request::decode(Kind::SelectTab, &body, true).is_err());
+        for len in 0..body.len() {
+            assert!(Request::decode(Kind::SpcAction, &body[..len], true).is_err());
+        }
+        body.push(b'c');
+        assert!(Request::decode(Kind::SpcAction, &body, true).is_err());
+    }
 }

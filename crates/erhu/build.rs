@@ -11,6 +11,7 @@ fn main() {
 
     for path in [
         "../erhu-spc/src",
+        "../erhu-protocol/src",
         "../erhu-spc/Cargo.toml",
         "../../Cargo.toml",
         "../../Cargo.lock",

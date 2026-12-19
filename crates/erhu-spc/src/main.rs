@@ -1,3 +1,5 @@
+#[cfg(target_os = "wasi")]
+mod actions;
 #[cfg(any(target_os = "wasi", test))]
 mod descriptions;
 #[cfg(any(target_os = "wasi", test))]

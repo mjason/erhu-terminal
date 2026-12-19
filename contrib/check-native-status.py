@@ -77,6 +77,114 @@ async def until(predicate):
             await asyncio.sleep(0.05)
 
 
+async def check_monitor(root, port, token):
+    metrics = root / f"erhu-{os.getuid()}" / "metrics" / "snapshot"
+    sample = dict(cpu=45, cores=[[0, 60], [1, None]], memory=dict(used=10, total=20),
+                  unified_memory=False, gpus=[
+                      dict(name="GB10", utilization=89, memory=None, unified_memory=True),
+                      dict(name="GPU 1", utilization=32, memory=dict(used=3, total=8), unified_memory=False)])
+    def write(timestamp, cpu):
+        tmp = metrics.with_suffix(".pending")
+        tmp.write_text(f"{timestamp}\nCPU {cpu}%\n" + json.dumps(sample))
+        tmp.replace(metrics)
+
+    async with attach(root, port, token, 0x11, 110, 30, accepted=0x11) as (_, _, streams):
+        reader, control = await streams.get()
+        assert (await receive(reader))[0] == 29
+        async def next_sample(subscription):
+            while True:
+                kind, data = await receive(reader)
+                if kind == 29:
+                    continue
+                assert kind == 36 and data[:4] == struct.pack(">I", subscription)
+                return data[4:]
+        write(int(time.time()), 45)
+        frame(control, 35, struct.pack(">I", 5))
+        detail = json.loads(await next_sample(5))
+        assert detail["cores"] == sample["cores"] and detail["gpus"] == sample["gpus"]
+        write(0, 5)
+        while await next_sample(5):
+            pass
+        frame(control, 35, bytes(4))
+        await asyncio.sleep(0.3)
+        write(int(time.time()), 66)
+        while True:
+            kind, data = await receive(reader)
+            assert kind == 29, "unexpected detail after unsubscribe"
+            if json.loads(data).get("metrics") == "CPU 66%":
+                break
+        frame(control, 35, struct.pack(">I", 6))
+        assert json.loads(await next_sample(6))["memory"] == sample["memory"]
+        print("Monitor subscription, multiple GPUs, stale samples, unsubscribe and resubscribe passed.")
+
+
+async def check_spc(root, port, token):
+    async with attach(root, port, token, 0xb, 120, 36, accepted=0xb) as (screen, keys, streams):
+        reader, control = await streams.get()
+        view = {}
+
+        async def event():
+            nonlocal view
+            kind, body = await receive(reader)
+            data = json.loads(body)
+            if kind == 29 and data["part"] == 0:
+                view = data
+            return kind, data
+
+        async def wait_for(predicate):
+            async with asyncio.timeout(8):
+                while not predicate(view):
+                    await event()
+
+        async def action(path, expected="ok", epoch=None, pane=None):
+            payload = struct.pack(">IQQI", 60, epoch or int(view["epoch"]), int(view["activeTabId"]),
+                                  view["spcPane"] if pane is None else pane)
+            frame(control, 34, payload + path.encode())
+            while True:
+                kind, result = await event()
+                if kind == 31:
+                    assert result == {"requestId": 60, "status": expected}, result
+                    return
+
+        await wait_for(lambda v: "wmh" in v.get("spc", []))
+        await action("c", "stale_session", epoch=999)
+        await action("wx", "failed", pane=0xffffffff)
+        first = view["activeTabId"]
+        await action("n")
+        await wait_for(lambda v: len(v["tabs"]) == 2 and v["activeTabId"] != first and "spcPane" in v)
+        await action("t")
+        await until(lambda: "Switch tab" in "".join(screen.display))
+        await wait_for(lambda v: "spcPane" not in v)
+        frame(keys, 3, b"\x1b")
+        await wait_for(lambda v: "spcPane" in v)
+        await action("c")
+        await wait_for(lambda v: len(v["tabs"]) == 1 and "spcPane" in v)
+        old_pane = view["spcPane"]
+        await action("v")
+        await wait_for(lambda v: v.get("spcPane", old_pane) != old_pane)
+        right = view["spcPane"]
+        await action("wmh")
+        await wait_for(lambda v: v.get("spcPane") == old_pane)
+        await action("wml")
+        await wait_for(lambda v: v.get("spcPane") == right)
+        await action("wx")
+        await wait_for(lambda v: v.get("spcPane") == old_pane)
+        await action("/")
+        await wait_for(lambda v: "spcPane" not in v)
+        frame(keys, 3, b"\x04")
+        await wait_for(lambda v: "spcPane" in v)
+        for cmd, title in [("p", "Switch pane"), ("es", "Switch session"), ("em", "Manage sessions"), (None, "Commands")]:
+            if cmd:
+                await action(cmd)
+            else:
+                frame(keys, 3, b"\x04")
+            await until(lambda: title in "".join(screen.display))
+            await wait_for(lambda v: "spcPane" not in v)
+            frame(keys, 3, b"\x1b")
+            await wait_for(lambda v: "spcPane" in v)
+        print("Native SPC, stale target rejection, panel routing and tab commands passed.")
+
+
 async def check(binary, env, root, port, token):
     async with attach(root, port, token, None, 100, 24) as (legacy, _, _):
         await until(lambda: "SPC" in legacy.display[-1])
@@ -90,6 +198,7 @@ async def check(binary, env, root, port, token):
                     if predicate(view):
                         return view
             first = await next_view(lambda v: v["barRow"] == 23)
+            assert "spc" not in first and "spcPane" not in first
             assert first["session"] == "main" and len(first["tabs"]) == 1
             metrics_file = root / f"erhu-{os.getuid()}" / "metrics" / "snapshot"
             for summary in ("CPU 17% · RAM 4/16G · GPU 9%", "CPU 21% · RAM 5/16G · GPU 13%"):
@@ -309,6 +418,8 @@ async def main(binary, root):
             line = await server.stderr.readline()
             assert b"erhu service listening" in line, line
             port = int(line.split(b":")[-1])
+            await check_monitor(root, port, token)
+            await check_spc(root, port, token)
             await check(binary, env, root, port, token)
             await check_resume(root, port, token)
     finally:

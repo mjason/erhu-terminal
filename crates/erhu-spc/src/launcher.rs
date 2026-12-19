@@ -27,11 +27,18 @@ impl ZellijSharedPlugin for Launcher {
     }
 
     fn pipe(&mut self, message: PipeMessage, context: EventContext) -> RenderResponse {
-        if message.source == PipeSource::Keybind
-            && message.name == "open"
-            && context.client_id.is_some()
-        {
-            self.open_space_menu();
+        if message.source == PipeSource::Keybind && context.client_id.is_some() {
+            if message.name == "erhu-spc-open" {
+                self.open_space_menu(None);
+            } else if message.name == "native-spc"
+                && let Some(path) = message.payload.as_deref()
+                && erhu_protocol::spc::is_leaf(path)
+            {
+                match path {
+                    "p" | "t" | "es" | "em" => self.open_space_menu(Some(path)),
+                    _ => crate::actions::run(path),
+                }
+            }
         }
         RenderResponse::Nothing
     }
@@ -61,7 +68,7 @@ fn configure_client_bindings(keybindings: KeybindsVec) {
         .map(|(mode, _)| {
             let mode = format!("{mode:?}").to_ascii_lowercase();
             format!(
-                r#"{mode} {{ bind "Ctrl d" {{ MessagePluginId {plugin_id} {{ name "open"; }}; }}; }};"#
+                r#"{mode} {{ bind "Ctrl d" {{ MessagePluginId {plugin_id} {{ name "erhu-spc-open"; }}; }}; }};"#
             )
         })
         .collect();
@@ -71,10 +78,14 @@ fn configure_client_bindings(keybindings: KeybindsVec) {
 }
 
 impl Launcher {
-    fn open_space_menu(&self) {
+    fn open_space_menu(&self, panel: Option<&str>) {
+        let mut config = self.configuration.clone();
+        if let Some(panel) = panel {
+            config.insert("native_spc_panel".into(), panel.into());
+        }
         open_plugin_popup_with_options(
             "zellij:erhu-spc-menu",
-            self.configuration.clone(),
+            config,
             0,
             0,
             WIDTH,

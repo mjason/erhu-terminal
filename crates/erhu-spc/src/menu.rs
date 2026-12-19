@@ -1,10 +1,7 @@
 use std::collections::BTreeMap;
 
 use erhu_protocol::MAIN_SESSION;
-use zellij_tile::prelude::{
-    actions::{Action, RunCommandAction},
-    *,
-};
+use zellij_tile::prelude::*;
 
 use crate::descriptions::{Description, Descriptions};
 use crate::input_method::InputMethod;
@@ -42,7 +39,13 @@ impl ZellijPlugin for SpaceMenu {
             .get("session_manager")
             .is_none_or(|v| v != "true");
         self.standalone = configuration.get("standalone").is_some_and(|v| v == "true");
+        let initial = configuration
+            .get("native_spc_panel")
+            .and_then(|key| Page::panel(key));
         self.descriptions = Descriptions::from_configuration(configuration);
+        if let Some(page) = initial {
+            self.open(page);
+        }
         if !self.from_spc {
             self.page = Page::ManageSessions;
             self.refresh_sessions();
@@ -421,107 +424,61 @@ impl SpaceMenu {
         use Page::*;
 
         match self.page {
-            Root => vec![
-                Entry::new(
-                    's',
-                    "Split below",
-                    Description::SplitBelow,
-                    Split(Direction::Down),
-                ),
-                Entry::new(
-                    'v',
-                    "Split right",
-                    Description::SplitRight,
-                    Split(Direction::Right),
-                ),
-                Entry::new('p', "Switch pane…", Description::PaneList, Menu(PanesList)),
-                Entry::new('t', "Switch tab…", Description::TabList, Menu(TabsList)),
-                Entry::new('n', "New tab", Description::NewTab, NewTab),
-                Entry::new('c', "Close tab", Description::CloseTab, CloseTab),
-                Entry::new('w', "Pane tools", Description::Panes, Menu(Windows)),
-                Entry::new('e', "Session", Description::Session, Menu(Session)),
-                Entry::new('/', "Search scrollback", Description::Search, Search),
-                Entry::new('m', "Resource monitor", Description::Metrics, Metrics),
-            ],
-            Windows => vec![
-                Entry::new('m', "Move focus", Description::MoveFocus, Menu(PaneFocus)),
-                Entry::new(
-                    'r',
-                    "Resize pane",
-                    Description::ResizePane,
-                    Menu(PaneResize),
-                ),
-                Entry::new(
-                    'f',
-                    "Toggle fullscreen",
-                    Description::Fullscreen,
-                    Fullscreen,
-                ),
-                Entry::new(
-                    'a',
-                    "Toggle floating panes",
-                    Description::Floating,
-                    Floating,
-                ),
-                Entry::new('x', "Close focused pane", Description::ClosePane, ClosePane),
-            ],
-            PaneFocus => vec![
-                Entry::new(
-                    'h',
-                    "Focus left",
-                    Description::FocusLeft,
-                    MoveFocus(Direction::Left),
-                ),
-                Entry::new(
-                    'j',
-                    "Focus below",
-                    Description::FocusBelow,
-                    MoveFocus(Direction::Down),
-                ),
-                Entry::new(
-                    'k',
-                    "Focus above",
-                    Description::FocusAbove,
-                    MoveFocus(Direction::Up),
-                ),
-                Entry::new(
-                    'l',
-                    "Focus right",
-                    Description::FocusRight,
-                    MoveFocus(Direction::Right),
-                ),
-            ],
-            PaneResize => vec![
-                Entry::new(
-                    'g',
-                    "Grow pane",
-                    Description::GrowPane,
-                    ResizePane(Resize::Increase),
-                ),
-                Entry::new(
-                    's',
-                    "Shrink pane",
-                    Description::ShrinkPane,
-                    ResizePane(Resize::Decrease),
-                ),
-            ],
-            Session => vec![
-                Entry::new('n', "New session", Description::NewSession, NewSession),
-                Entry::new(
-                    's',
-                    "Switch session…",
-                    Description::SessionList,
-                    Menu(SessionsList),
-                ),
-                Entry::new(
-                    'm',
-                    "Manage sessions…",
-                    Description::ManageSessions,
-                    Menu(ManageSessions),
-                ),
-                Entry::new('d', "Detach", Description::Detach, Detach),
-                Entry::new('t', "Take over session", Description::Takeover, Takeover),
-            ],
+            Root | Windows | PaneFocus | PaneResize | Session => {
+                let prefix = match self.page {
+                    Windows => "w",
+                    PaneFocus => "wm",
+                    PaneResize => "wr",
+                    Session => "e",
+                    _ => "",
+                };
+                erhu_protocol::spc::ITEMS
+                    .iter()
+                    .filter_map(|&(path, label)| {
+                        let key = path.strip_prefix(prefix)?.as_bytes();
+                        if key.len() != 1 {
+                            return None;
+                        }
+                        let description = match path {
+                            "s" => Description::SplitBelow,
+                            "v" => Description::SplitRight,
+                            "p" => Description::PaneList,
+                            "t" => Description::TabList,
+                            "n" => Description::NewTab,
+                            "c" => Description::CloseTab,
+                            "w" => Description::Panes,
+                            "e" => Description::Session,
+                            "/" => Description::Search,
+                            "m" => Description::Metrics,
+                            "wm" => Description::MoveFocus,
+                            "wr" => Description::ResizePane,
+                            "wf" => Description::Fullscreen,
+                            "wa" => Description::Floating,
+                            "wx" => Description::ClosePane,
+                            "wmh" => Description::FocusLeft,
+                            "wmj" => Description::FocusBelow,
+                            "wmk" => Description::FocusAbove,
+                            "wml" => Description::FocusRight,
+                            "wrg" => Description::GrowPane,
+                            "wrs" => Description::ShrinkPane,
+                            "en" => Description::NewSession,
+                            "es" => Description::SessionList,
+                            "em" => Description::ManageSessions,
+                            "ed" => Description::Detach,
+                            "et" => Description::Takeover,
+                            _ => return None,
+                        };
+                        let command = match path {
+                            "w" => Menu(Windows),
+                            "wm" => Menu(PaneFocus),
+                            "wr" => Menu(PaneResize),
+                            "e" => Menu(Session),
+                            _ => Page::panel(path).map(Menu).unwrap_or(Run(path)),
+                        };
+                        Some(Entry::new(char::from(key[0]), label, description, command))
+                    })
+                    .collect()
+            }
             SessionsList => self
                 .sessions
                 .iter()
@@ -624,6 +581,16 @@ enum Page {
 }
 
 impl Page {
+    fn panel(path: &str) -> Option<Self> {
+        match path {
+            "p" => Some(Self::PanesList),
+            "t" => Some(Self::TabsList),
+            "es" => Some(Self::SessionsList),
+            "em" => Some(Self::ManageSessions),
+            _ => None,
+        }
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Root => "Commands",
@@ -754,25 +721,13 @@ impl Entry {
 #[derive(Clone, Copy)]
 enum Command {
     Menu(Page),
-    Split(Direction),
+    Run(&'static str),
     FocusPane(PaneId),
-    MoveFocus(Direction),
-    ResizePane(Resize),
-    Fullscreen,
-    Floating,
-    ClosePane,
-    NewTab,
-    CloseTab,
-    NewSession,
     FocusTab(usize),
     FocusSession(usize),
     OpenManagedSession(usize),
     CancelSessionAction,
     ExecuteSessionAction,
-    Detach,
-    Takeover,
-    Search,
-    Metrics,
 }
 
 impl Command {
@@ -783,61 +738,11 @@ impl Command {
             | Self::OpenManagedSession(_)
             | Self::CancelSessionAction
             | Self::ExecuteSessionAction => unreachable!("handled by the menu"),
-            Self::Split(direction) => run_action(
-                Action::NewPane {
-                    direction: Some(direction),
-                    pane_name: None,
-                    start_suppressed: false,
-                },
-                BTreeMap::new(),
-            ),
+            Self::Run(path) => crate::actions::run(path),
             Self::FocusPane(pane) => focus_pane_with_id(pane, false, false),
-            Self::MoveFocus(direction) => move_focus(direction),
-            Self::ResizePane(resize) => resize_focused_pane(resize),
-            Self::Fullscreen => toggle_focus_fullscreen(),
-            Self::Floating => toggle_floating_panes(None),
-            Self::ClosePane => {
-                if let Ok((_, pane)) = get_focused_pane_info() {
-                    close_pane_with_id(pane);
-                }
-            }
-            Self::NewTab => {
-                new_tab(None::<&str>, None);
-            }
-            Self::CloseTab => close_focused_tab(),
-            Self::NewSession => switch_session(None),
             Self::FocusTab(id) => {
                 if let Some(tab) = tabs.iter().find(|tab| tab.tab_id == id) {
                     switch_tab_to(tab.position as u32 + 1);
-                }
-            }
-            Self::Detach => detach(),
-            Self::Takeover => disconnect_other_clients(),
-            Self::Search => switch_to_input_mode(&InputMode::EnterSearch),
-            Self::Metrics => {
-                if let Some(executable) = std::env::var_os("ERHU_EXECUTABLE") {
-                    run_action(
-                        Action::NewFloatingPane {
-                            command: Some(RunCommandAction {
-                                command: executable.into(),
-                                args: vec!["stats".into()],
-                                ..Default::default()
-                            }),
-                            pane_name: Some("Resource monitor".into()),
-                            coordinates: FloatingPaneCoordinates::new(
-                                Some("10%".into()),
-                                Some("10%".into()),
-                                Some("80%".into()),
-                                Some("80%".into()),
-                                None,
-                                None,
-                            ),
-                            near_current_pane: false,
-                            no_focus: false,
-                            tab_id: None,
-                        },
-                        BTreeMap::new(),
-                    );
                 }
             }
         }

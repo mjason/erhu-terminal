@@ -3,6 +3,7 @@
 pub mod native_status;
 #[cfg(unix)]
 pub mod preview_origin;
+pub mod spc;
 use std::io;
 
 pub const ALPN: &[u8] = b"erhu/2";
@@ -16,6 +17,8 @@ pub const INPUT_METHOD_MARKER: &str = "\x1b]8;;erhu-ime:";
 pub const NATIVE_STATUS: u32 = 1;
 pub const SPC_IME: u32 = 2;
 pub const SESSION_RESUME: u32 = 4;
+pub const NATIVE_SPC: u32 = 8;
+pub const NATIVE_METRICS: u32 = 16;
 pub type ResumeId = [u8; 16];
 
 pub fn decode_capabilities(bytes: &[u8]) -> io::Result<(u32, &[u8])> {
@@ -69,6 +72,9 @@ pub enum Kind {
     TakeoverResult = 14,
     Workspace = 32,
     Resume = 33,
+    SpcAction = 34,
+    MetricsSubscription = 35,
+    MetricsSample = 36,
     ClipboardUpload = 25,
     ClipboardFileUpload = 26,
     AttachWithCapabilities = 27,
@@ -99,6 +105,9 @@ impl TryFrom<u8> for Kind {
             14 => Ok(Self::TakeoverResult),
             32 => Ok(Self::Workspace),
             33 => Ok(Self::Resume),
+            34 => Ok(Self::SpcAction),
+            35 => Ok(Self::MetricsSubscription),
+            36 => Ok(Self::MetricsSample),
             25 => Ok(Self::ClipboardUpload),
             26 => Ok(Self::ClipboardFileUpload),
             27 => Ok(Self::AttachWithCapabilities),

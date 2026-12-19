@@ -14,6 +14,7 @@ use zellij_utils::session_events::CliEvent;
 pub enum Request {
     Enable,
     Select(u32, u64),
+    Spc(u32, u64, u32, String),
     Closed,
 }
 
@@ -68,6 +69,7 @@ impl Screen {
                             let Some(line) = line? else {break};
                             dispatch(match serde_json::from_str(&line)? {
                                 LocalCommand::Enable => Request::Enable,
+                                LocalCommand::Spc { id, tab, pane, path } => Request::Spc(id, tab, pane, path),
                                 LocalCommand::Select { id, tab } => Request::Select(id, tab),
                             })?;
                             continue;
@@ -92,6 +94,39 @@ impl Screen {
                 last_bar: None,
             },
         );
+    }
+
+    // Only intercept the launcher binding on this particular client. Search,
+    // popups and customized Ctrl-D bindings continue to handle their own keys.
+    fn erhu_spc_target(&self, client: ClientId) -> Option<(u32, u32)> {
+        let tab = self.tabs.get(self.active_tab_ids.get(&client)?)?;
+        if tab.has_focused_popup_for_client(client) {
+            return None;
+        }
+        let PaneId::Terminal(pane) = tab.get_active_pane_id(client)? else {
+            return None;
+        };
+        let mode = self
+            .mode_info
+            .get(&client)
+            .unwrap_or(&self.default_mode_info)
+            .mode;
+        let key = KeyWithModifier::new(zellij_utils::data::BareKey::Char('d')).with_ctrl_modifier();
+        let (_, keys) = self
+            .client_keybinds
+            .get(&client)
+            .unwrap_or(&self.default_keybinds)
+            .iter()
+            .find(|(bound, _)| *bound == mode)?;
+        let (_, actions) = keys.iter().find(|(bound, _)| *bound == key)?;
+        match actions.as_slice() {
+            [Action::KeybindPipe {
+                name: Some(name),
+                plugin_id: Some(plugin),
+                ..
+            }] if name == "erhu-spc-open" => Some((*plugin, pane)),
+            _ => None,
+        }
     }
 
     fn candidate_bar(&self, client: ClientId) -> Option<(PaneId, usize)> {
@@ -192,6 +227,7 @@ impl Screen {
                 continue;
             };
             let bar = self.candidate_bar(id);
+            let spc_pane = self.erhu_spc_target(id).map(|(_, pane)| pane);
             let binding = self.erhu_status_clients.get_mut(&id).unwrap();
             let reserved = if binding.enabled { bar } else { None };
             if reserved != binding.last_bar {
@@ -230,6 +266,7 @@ impl Screen {
             binding.views.send_if_modified(|prev| {
                 if prev.as_ref().is_some_and(|v| {
                     v.bar_row == row
+                        && v.spc_pane == spc_pane
                         && v.session == self.session_name
                         && v.active_tab_id == active
                         && v.tabs.len() == self.tabs.len()
@@ -254,6 +291,7 @@ impl Screen {
                     session: self.session_name.clone(),
                     active_tab_id: active,
                     bar_row: row,
+                    spc_pane,
                     tabs: tabs
                         .into_iter()
                         .map(|t| native_status::Tab {
@@ -297,6 +335,56 @@ impl Screen {
                     .and_then(|id| self.tabs.get_mut(id))
                 {
                     tab.set_force_render();
+                }
+            }
+            Request::Spc(id, tab, pane, path) => {
+                let results = binding.results.clone();
+                let active = self
+                    .active_tab_ids
+                    .get(&client)
+                    .and_then(|id| self.tabs.get(id))
+                    .map(|tab| tab.erhu_status_id);
+                let status = if let Some((plugin, current)) = self
+                    .erhu_spc_target(client)
+                    .filter(|_| active == Some(tab) && erhu_protocol::spc::is_leaf(&path))
+                {
+                    if current == pane
+                        && self
+                            .bus
+                            .senders
+                            .send_to_plugin(PluginInstruction::KeybindPipe {
+                                name: "native-spc".into(),
+                                payload: Some(path),
+                                plugin: None,
+                                args: None,
+                                configuration: None,
+                                floating: None,
+                                pane_id_to_replace: None,
+                                pane_title: None,
+                                cwd: None,
+                                skip_cache: false,
+                                cli_client_id: client,
+                                plugin_and_client_id: Some((plugin, client)),
+                                notification_end: None,
+                            })
+                            .is_ok()
+                    {
+                        "ok"
+                    } else {
+                        "failed"
+                    }
+                } else {
+                    "failed"
+                };
+                if results
+                    .try_send(LocalEvent::Result {
+                        id,
+                        status: status.into(),
+                    })
+                    .is_err()
+                {
+                    self.handle_erhu_status(client, generation, Request::Closed);
+                    return;
                 }
             }
             Request::Select(id, tab) => {

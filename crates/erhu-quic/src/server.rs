@@ -271,7 +271,8 @@ async fn handle(
     if matches!(kind, Kind::AttachWithCapabilities | Kind::Resume) {
         let mut enabled = mask & erhu_protocol::SPC_IME;
         if native.is_some() {
-            enabled |= erhu_protocol::NATIVE_STATUS;
+            enabled |= erhu_protocol::NATIVE_STATUS
+                | (mask & (erhu_protocol::NATIVE_SPC | erhu_protocol::NATIVE_METRICS));
         }
         if registration.resume_id.is_some() {
             enabled |= erhu_protocol::SESSION_RESUME;
@@ -296,7 +297,7 @@ async fn handle(
         async {
             tokio::select! {
                 status = async {
-                    if let Some(native) = native { native.run(&registration).await } else { std::future::pending().await }
+                    if let Some(native) = native { native.run(&registration, mask).await } else { std::future::pending().await }
                 } => status.and_then(|()| anyhow::bail!("status channel closed")),
                 error = connection.closed() => Err(error.into()),
                 inbound = receive_input(&mut recv, &pty, &registration, &replies) => {
