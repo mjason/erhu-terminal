@@ -85,11 +85,20 @@ impl Screen {
             let name = self.session_name.clone();
             let senders = self.bus.senders.clone();
             crate::global_async_runtime::get_tokio_runtime().spawn_blocking(move || {
-                let (live, saved) = crate::background_jobs::scan_session_list_default_dirs(
+                let (mut live, mut saved) = crate::background_jobs::scan_session_list_default_dirs(
                     &name,
                     &[],
                     &BTreeMap::new(),
                 );
+                // Socket registration precedes the first metadata snapshot. Keep
+                // new sessions visible during that window, just like erhu ls.
+                if let Ok(sessions) = zellij_utils::sessions::get_sessions() {
+                    for (session, _) in sessions {
+                        saved.remove(&session);
+                        live.entry(session.clone())
+                            .or_insert_with(|| SessionInfo::new(session));
+                    }
+                }
                 let _ = senders
                     .send_to_screen(ScreenInstruction::UpdateSessionInfos(live, saved, None));
             });

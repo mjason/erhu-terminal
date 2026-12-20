@@ -863,7 +863,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "erhu"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "clap",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "erhu-metrics"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -890,14 +890,14 @@ dependencies = [
 
 [[package]]
 name = "erhu-protocol"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "erhu-quic"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "base64",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "erhu-spc"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "crossterm",
  "erhu-protocol",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "erhu-tty"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "nix 0.32.0",
  "tokio",
