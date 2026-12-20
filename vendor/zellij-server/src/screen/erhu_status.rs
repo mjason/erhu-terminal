@@ -21,16 +21,18 @@ pub enum Request {
 pub(super) struct Binding {
     generation: u64,
     enabled: bool,
+    external: bool,
     views: watch::Sender<Option<View>>,
     results: mpsc::Sender<LocalEvent>,
-    last_bar: Option<(PaneId, usize)>,
 }
 
 impl Screen {
     pub(super) fn register_erhu_status(&mut self, id: ClientId, env: &BTreeMap<String, String>) {
-        if env.get("TERM_PROGRAM").map(String::as_str) != Some(native_status::PROGRAM) {
-            return;
-        }
+        let external = match env.get("TERM_PROGRAM").map(String::as_str) {
+            Some(native_status::PROGRAM) => false,
+            Some(native_status::EXTERNAL_PROGRAM) => !self.session_is_mirrored,
+            _ => return,
+        };
         let Some(name) = env.get("TERM_PROGRAM_VERSION") else {
             return;
         };
@@ -89,18 +91,39 @@ impl Screen {
             Binding {
                 generation,
                 enabled: false,
+                external,
                 views,
                 results,
-                last_bar: None,
             },
         );
+        if external {
+            self.update_erhu_grid(id);
+        }
     }
 
-    // Only intercept the launcher binding on this particular client. Search,
-    // popups and customized Ctrl-D bindings continue to handle their own keys.
-    fn erhu_spc_target(&self, client: ClientId) -> Option<(u32, u32)> {
+    pub(super) fn erhu_external_status(&self, id: ClientId) -> bool {
+        self.erhu_status_clients
+            .get(&id)
+            .is_some_and(|b| b.external)
+    }
+
+    fn update_erhu_grid(&mut self, id: ClientId) {
+        self.erhu_bars.remove(&id);
+        if let Some(size) = self.erhu_grid_sizes.get(&id).copied() {
+            self.set_client_size(id, size);
+            if let Some(&tab) = self.active_tab_ids.get(&id) {
+                let _ = self.recompute_tab_size(tab);
+                if let Some(tab) = self.tabs.get_mut(&tab) {
+                    tab.set_force_render();
+                }
+            }
+        }
+    }
+
+    // Advertise SPC only for an active terminal in locked mode.
+    fn erhu_spc_target(&self, client: ClientId) -> Option<u32> {
         let tab = self.tabs.get(self.active_tab_ids.get(&client)?)?;
-        if tab.has_focused_popup_for_client(client) {
+        if self.erhu_menus.contains_key(&client) || tab.has_focused_popup_for_client(client) {
             return None;
         }
         let PaneId::Terminal(pane) = tab.get_active_pane_id(client)? else {
@@ -111,34 +134,17 @@ impl Screen {
             .get(&client)
             .unwrap_or(&self.default_mode_info)
             .mode;
-        let key = KeyWithModifier::new(zellij_utils::data::BareKey::Char('d')).with_ctrl_modifier();
-        let (_, keys) = self
-            .client_keybinds
-            .get(&client)
-            .unwrap_or(&self.default_keybinds)
-            .iter()
-            .find(|(bound, _)| *bound == mode)?;
-        let (_, actions) = keys.iter().find(|(bound, _)| *bound == key)?;
-        match actions.as_slice() {
-            [Action::KeybindPipe {
-                name: Some(name),
-                plugin_id: Some(plugin),
-                ..
-            }] if name == "erhu-spc-open" => Some((*plugin, pane)),
-            _ => None,
-        }
+        (mode == InputMode::Locked).then_some(pane)
     }
 
-    fn candidate_bar(&self, client: ClientId) -> Option<(PaneId, usize)> {
+    fn candidate_bar(&self, client: ClientId) -> Option<usize> {
         if self.session_is_mirrored {
             return None;
         }
-        self.tabs
-            .get(self.active_tab_ids.get(&client)?)?
-            .erhu_status_bar(client)
+        Some(self.tabs.get(self.active_tab_ids.get(&client)?)?.size.rows)
     }
 
-    pub(super) fn erhu_reserved_bar(&self, client: ClientId) -> Option<(PaneId, usize)> {
+    pub(super) fn erhu_reserved_bar(&self, client: ClientId) -> Option<usize> {
         self.erhu_status_clients
             .get(&client)
             .filter(|b| b.enabled)?;
@@ -210,7 +216,7 @@ impl Screen {
         }
     }
 
-    pub(super) fn update_erhu_views(&mut self, output: &mut Output) {
+    pub(super) fn update_erhu_views(&mut self) {
         if self.erhu_status_clients.is_empty() {
             return;
         }
@@ -227,30 +233,13 @@ impl Screen {
                 continue;
             };
             let bar = self.candidate_bar(id);
-            let spc_pane = self.erhu_spc_target(id).map(|(_, pane)| pane);
+            let spc_pane = self.erhu_spc_target(id);
             let binding = self.erhu_status_clients.get_mut(&id).unwrap();
-            let reserved = if binding.enabled { bar } else { None };
-            if reserved != binding.last_bar {
-                if let Some((PaneId::Plugin(plugin), _)) = binding.last_bar {
-                    if let Some(tab) = self.tabs.get_mut(&active) {
-                        tab.mark_plugin_pane_for_full_render(plugin);
-                    }
-                }
-                if let Some((_, row)) = reserved {
-                    output.add_pre_vte_instruction_to_client(
-                        id,
-                        &format!("\x1b7\x1b[{};1H\x1b[0m\x1b[2K\x1b8", row + 1),
-                    );
-                }
-                binding.last_bar = reserved;
-            }
-            if let Some((pane, _)) = reserved {
-                output.erhu_reserved_bars.insert(id, pane);
-            }
             let Some(active) = self.tabs.get(&active).map(|t| t.erhu_status_id) else {
                 continue;
             };
-            let row = bar.map(|(_, row)| row);
+            let external_status = binding.external;
+            let row = if external_status { None } else { bar };
             let focused_pane = |tab: &Tab| {
                 tab.get_active_pane_id(id)
                     .filter(|pane| matches!(pane, PaneId::Terminal(_)))
@@ -290,6 +279,7 @@ impl Screen {
                 *prev = Some(View {
                     session: self.session_name.clone(),
                     active_tab_id: active,
+                    external_status,
                     bar_row: row,
                     spc_pane,
                     tabs: tabs
@@ -329,13 +319,7 @@ impl Screen {
             Request::Enable => binding.enabled = true,
             Request::Closed => {
                 self.erhu_status_clients.remove(&client);
-                if let Some(tab) = self
-                    .active_tab_ids
-                    .get(&client)
-                    .and_then(|id| self.tabs.get_mut(id))
-                {
-                    tab.set_force_render();
-                }
+                self.update_erhu_grid(client);
             }
             Request::Spc(id, tab, pane, path) => {
                 let results = binding.results.clone();
@@ -344,35 +328,13 @@ impl Screen {
                     .get(&client)
                     .and_then(|id| self.tabs.get(id))
                     .map(|tab| tab.erhu_status_id);
-                let status = if let Some((plugin, current)) = self
-                    .erhu_spc_target(client)
-                    .filter(|_| active == Some(tab) && erhu_protocol::spc::is_leaf(&path))
+                let status = if binding.enabled
+                    && active == Some(tab)
+                    && erhu_protocol::spc::is_leaf(&path)
+                    && self.erhu_spc_target(client) == Some(pane)
                 {
-                    if current == pane
-                        && self
-                            .bus
-                            .senders
-                            .send_to_plugin(PluginInstruction::KeybindPipe {
-                                name: "native-spc".into(),
-                                payload: Some(path),
-                                plugin: None,
-                                args: None,
-                                configuration: None,
-                                floating: None,
-                                pane_id_to_replace: None,
-                                pane_title: None,
-                                cwd: None,
-                                skip_cache: false,
-                                cli_client_id: client,
-                                plugin_and_client_id: Some((plugin, client)),
-                                notification_end: None,
-                            })
-                            .is_ok()
-                    {
-                        "ok"
-                    } else {
-                        "failed"
-                    }
+                    self.run_erhu_spc(client, &path);
+                    "ok"
                 } else {
                     "failed"
                 };

@@ -44,6 +44,7 @@ mod attention;
 mod event_subscribers;
 mod hidden_bars;
 mod erhu_status;
+mod erhu_spc;
 mod live_view;
 mod mirror;
 mod popups;
@@ -2230,6 +2231,9 @@ pub(crate) struct Screen {
     host_notification_protocol: HostNotificationProtocol,
     erhu_process_names: HashMap<PaneId, String>,
     erhu_cwds: HashMap<PaneId, String>,
+    erhu_grid_sizes: HashMap<ClientId, Size>,
+    erhu_menus: HashMap<ClientId, erhu_spc::Menu>,
+    erhu_bars: HashMap<ClientId, erhu_spc::Bar>,
     erhu_status_clients: HashMap<ClientId, erhu_status::Binding>,
     erhu_preview_bridges: Rc<RefCell<HashMap<ClientId, String>>>,
     client_host_terminal_env: HashMap<ClientId, BTreeMap<String, String>>,
@@ -2611,6 +2615,9 @@ impl Screen {
             host_notification_protocol: HostNotificationProtocol::default(),
             erhu_process_names: HashMap::new(),
             erhu_cwds: HashMap::new(),
+            erhu_grid_sizes: HashMap::new(),
+            erhu_menus: HashMap::new(),
+            erhu_bars: HashMap::new(),
             erhu_status_clients: HashMap::new(),
             erhu_preview_bridges: Rc::default(),
             client_host_terminal_env: HashMap::new(),
@@ -3155,7 +3162,12 @@ impl Screen {
         }
     }
 
-    pub fn set_client_size(&mut self, client_id: ClientId, size: Size) {
+    pub fn set_client_size(&mut self, client_id: ClientId, mut size: Size) {
+        // Calculate content dimensions before taking the minimum across clients.
+        self.erhu_grid_sizes.insert(client_id, size);
+        if size.rows > 1 && !self.erhu_external_status(client_id) {
+            size.rows -= 1;
+        }
         self.client_sizes.insert(client_id, size);
     }
 
@@ -5928,7 +5940,7 @@ impl Screen {
                 self.structured_render_clients.clone(),
             );
 
-            self.update_erhu_views(&mut output);
+            self.update_erhu_views();
             output.collect_ansi_pane_contents =
                 self.pane_render_subscribers.values().any(|s| s.ansi);
 
@@ -6057,7 +6069,7 @@ impl Screen {
                 }
             }
 
-            if non_watcher_output_was_dirty || has_bell || has_osc7_update {
+            if self.draw_erhu(&mut output, non_watcher_output_was_dirty) || non_watcher_output_was_dirty || has_bell || has_osc7_update {
                 let mut serialized_output = output.serialize().context(err_context)?;
                 self.pace_structured_payloads(&mut serialized_output)
                     .context(err_context)?;
@@ -7097,6 +7109,7 @@ impl Screen {
         if removed_sixel_capability {
             self.push_sixel_host_support_to_tabs();
         }
+        self.erhu_grid_sizes.remove(&client_id);
         self.client_sizes.remove(&client_id);
         self.client_display_slots.borrow_mut().remove(&client_id);
         self.release_structured_render_state(client_id);
@@ -7107,6 +7120,8 @@ impl Screen {
         self.last_forwarded_osc7.remove(&client_id);
         self.client_host_focused.remove(&client_id);
         self.client_notification_protocols.remove(&client_id);
+        self.erhu_menus.remove(&client_id);
+        self.erhu_bars.remove(&client_id);
         self.erhu_status_clients.remove(&client_id);
         self.erhu_preview_bridges.borrow_mut().remove(&client_id);
         self.client_host_terminal_env.remove(&client_id);
@@ -7799,6 +7814,7 @@ impl Screen {
     ) -> Result<()> {
         self.peer_sessions_cache = new_session_infos;
         self.resurrectable_sessions_cache = resurrectable_sessions;
+        self.refresh_session_menus()?;
         if let Some((plugin_id, client_id)) = requesting_plugin {
             self.bus
                 .senders
@@ -11518,7 +11534,7 @@ pub(crate) fn screen_thread_main(
             ) => {
                 screen.record_client_input(client_id);
                 screen.release_live_view_if_unreachable(client_id);
-                if screen.send_key_to_popup(
+                if screen.erhu_key(client_id, &key_with_modifier) || screen.send_key_to_popup(
                     client_id,
                     key_with_modifier.clone(),
                     raw_bytes.clone(),
@@ -11552,6 +11568,15 @@ pub(crate) fn screen_thread_main(
                                 // waiting for it
             ) => {
                 screen.record_client_input(client_id);
+                // A fast follow-up key can already be queued before PopupStateChanged
+                // reaches the input router. Keep it out of the shell.
+                if screen.erhu_menus.contains_key(&client_id) {
+                    if let Some(key) = &key_with_modifier {
+                        screen.erhu_key(client_id, key);
+                        screen.render(None)?;
+                    }
+                    continue;
+                }
                 if let Some(plugin_id) = keybind_intercepts.get(&client_id) {
                     if let Some(key_with_modifier) = key_with_modifier {
                         let _ = screen
@@ -13382,7 +13407,7 @@ pub(crate) fn screen_thread_main(
                 _completion_tx, // the action ends here, dropping this will release anything
                                 // waiting for it
             ) => {
-                if !screen.erhu_reserved_bar(client_id).is_some_and(|(_, row)| row as isize == event.position.line()) {
+                if !screen.erhu_mouse(client_id, &event) {
                     screen.handle_mouse_event(event, client_id);
                 }
             },

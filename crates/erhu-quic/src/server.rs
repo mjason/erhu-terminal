@@ -238,7 +238,12 @@ async fn handle(
     let listener = if mask & erhu_protocol::NATIVE_STATUS != 0 {
         match tokio::net::UnixListener::bind(status.path().join("native")) {
             Ok(listener) => {
-                command.env("TERM_PROGRAM", erhu_protocol::native_status::PROGRAM);
+                let program = if mask & erhu_protocol::EXTERNAL_STATUS != 0 {
+                    erhu_protocol::native_status::EXTERNAL_PROGRAM
+                } else {
+                    erhu_protocol::native_status::PROGRAM
+                };
+                command.env("TERM_PROGRAM", program);
                 Some(listener)
             }
             Err(error) => {
@@ -270,7 +275,10 @@ async fn handle(
     };
     if matches!(kind, Kind::AttachWithCapabilities | Kind::Resume) {
         let mut enabled = mask & erhu_protocol::SPC_IME;
-        if native.is_some() {
+        if let Some(channel) = &native {
+            if channel.external_status() {
+                enabled |= erhu_protocol::EXTERNAL_STATUS;
+            }
             enabled |= erhu_protocol::NATIVE_STATUS
                 | (mask & (erhu_protocol::NATIVE_SPC | erhu_protocol::NATIVE_METRICS));
         }

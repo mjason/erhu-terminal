@@ -242,7 +242,7 @@ impl Hub {
             (requester, peers)
         };
         // Ready only confirms PTY creation. A cold Zellij attach can still be
-        // loading plugins when a client immediately requests takeover.
+        // initializing the session when a client immediately requests takeover.
         let session = timeout(Duration::from_secs(10), async {
             loop {
                 if let Ok(session) = crate::session_status::current(&requester.status_socket).await

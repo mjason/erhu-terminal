@@ -76,6 +76,8 @@ def smoke(binary, root):
 
         keys("work", "C-d")
         shown("work", "Commands")
+        panes = json.loads(run(binary, "-s", "a-current", "action", "list-panes", "--json"))
+        assert panes and not any(pane["is_plugin"] for pane in panes), panes
         keys("work", "e", "m")
         shown("work", "Current")
         keys("work", "Up", "Up", "x")

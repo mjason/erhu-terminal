@@ -118,6 +118,36 @@ async def check_monitor(root, port, token):
         print("Monitor subscription, multiple GPUs, stale samples, unsubscribe and resubscribe passed.")
 
 
+async def check_external(root, port, token):
+    async with attach(root, port, token, 0x21, 100, 24, accepted=0x21) as (screen, keys, streams):
+        reader, control = await streams.get()
+        kind, body = await receive(reader)
+        view = json.loads(body)
+        assert kind == 29 and view["barRow"] is None and view["tabs"], view
+        # Prove that the last VT row remains addressable and is not cleared.
+        frame(keys, 3, b"printf '\\033[24;1HLAST_ROW'; sleep .4\r")
+        await until(lambda: screen.display[23].startswith("LAST_ROW"))
+        async def check_size(rows, cols):
+            # Window changes are delivered asynchronously via SIGWINCH.
+            for _ in range(16):
+                frame(keys, 3, b"stty size\r")
+                await asyncio.sleep(.25)
+                if any(line.strip() == f"{rows} {cols}" for line in screen.display):
+                    return
+            raise AssertionError((rows, cols, screen.display))
+
+        screen.resize(lines=22, columns=100)
+        frame(keys, 5, struct.pack(">HH", 100, 22))
+        await check_size(22, 100)
+        async with attach(root, port, token, None, 90, 20) as (legacy, _, _):
+            await until(lambda: "SPC" in legacy.display[19])
+            await check_size(19, 90)
+        screen.resize(lines=24, columns=100)
+        frame(keys, 5, struct.pack(">HH", 100, 24))
+        await check_size(24, 100)
+        print("External status, last VT row, resize and mixed client geometry passed.")
+
+
 async def check_spc(root, port, token):
     async with attach(root, port, token, 0xb, 120, 36, accepted=0xb) as (screen, keys, streams):
         reader, control = await streams.get()
@@ -213,7 +243,7 @@ async def check(binary, env, root, port, token):
             await until(lambda: any(re.fullmatch(r"\s*\d+ 100\s*", line) for line in native.display)
                         and not native.display[23].strip())
             assert "SPC" in legacy.display[23]
-            subprocess.run([binary, "-s", "main", "action", "new-tab", "--name", "logs"],
+            subprocess.run([binary, "-s", "main", "action", "new-tab", "--no-focus", "--name", "logs"],
                            env=env, check=True, timeout=10, capture_output=True)
             view = await next_view(lambda v: len(v["tabs"]) == 2)
             target = next(t for t in view["tabs"] if t["id"] != view["activeTabId"])
@@ -326,11 +356,16 @@ async def check(binary, env, root, port, token):
     layout.write_text("layout { pane; }")
     subprocess.run([binary, "--layout", str(layout), "attach", "--create-background", "bare"],
                    env=env, check=True, timeout=10, capture_output=True)
-    async with attach(root, port, token, 3, 100, 24, session="bare", accepted=2) as (screen, keys, streams):
+    async with attach(root, port, token, 3, 100, 24, session="bare", accepted=3) as (screen, keys, streams):
         frame(keys, 3, b"echo ERHU_BARE_OK\r")
         await until(lambda: any(line.strip() == "ERHU_BARE_OK" for line in screen.display))
-        assert streams.empty()
-        print("Custom layout kept terminal and IME, without opening a status stream.")
+        # The reserved row belongs to the screen, even for a plain terminal layout.
+        async with asyncio.timeout(5):
+            reader, _ = await streams.get()
+            kind, data = await receive(reader)
+            assert kind == 29 and json.loads(data)["barRow"] == 23, (kind, data)
+        assert not screen.display[23].strip()
+        print("Plugin-free custom layout negotiated native status and IME.")
 
 
 async def check_resume(root, port, token, ca="cert.pem"):
@@ -358,7 +393,9 @@ async def check_resume(root, port, token, ca="cert.pem"):
                 assert result == b"session_busy", result
             # The old path for the recovering window is retired. The second
             # client must remain attached and able to resize its terminal.
-            await asyncio.wait_for(stale.read(), 4)
+            # aioquic reports a retired connection as EOF or ConnectionError.
+            with contextlib.suppress(ConnectionError):
+                await asyncio.wait_for(stale.read(), 4)
             frame(other, 5, struct.pack(">HH", 110, 30))
     async with attempt(first, credential=bytes(32)) as (result, _, _):
         assert result == b"attach rejected", result
@@ -400,7 +437,7 @@ async def main(binary, root):
     env.update(TMPDIR=str(root), ZELLIJ_SOCKET_DIR=str(root / "socket"), XDG_CACHE_HOME=str(root / "cache"),
                XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"),
                TERM="xterm-256color", SHELL="/bin/sh")
-    # Keep the embedded plugin from replacing deterministic samples during this test.
+    # Keep the service sampler from replacing deterministic samples during this test.
     metrics_dir = root / f"erhu-{os.getuid()}" / "metrics"
     metrics_dir.mkdir(mode=0o700, parents=True)
     metrics_lock = (metrics_dir / "sampler.lock").open("wb")
@@ -414,10 +451,11 @@ async def main(binary, root):
                  "--cert", "cert.pem", "--key", "key.pem", "--token-file", "token", cwd=root,
                  env=env, stderr=asyncio.subprocess.PIPE)
     try:
-        async with asyncio.timeout(75):
+        async with asyncio.timeout(100):
             line = await server.stderr.readline()
             assert b"erhu service listening" in line, line
             port = int(line.split(b":")[-1])
+            await check_external(root, port, token)
             await check_monitor(root, port, token)
             await check_spc(root, port, token)
             await check(binary, env, root, port, token)
@@ -432,7 +470,11 @@ async def main(binary, root):
                 with socket.socket(socket.AF_UNIX) as peer:
                     peer.connect(str(path))
                     pid, _, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-                    os.kill(pid, signal.SIGTERM)
+                    # A detached Zellij daemon can survive SIGTERM. Limit forced
+                    # cleanup to the exact test server behind this private socket.
+                    argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                    if argv[1:3] == [b"--server", os.fsencode(path)]:
+                        os.kill(pid, signal.SIGKILL)
         await asyncio.sleep(.2)
 
 

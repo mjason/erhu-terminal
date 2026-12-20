@@ -48,7 +48,7 @@ impl Registry {
     }
 }
 
-/// Called by the bundled SPC plugin on the server, using the same private socket as file commands.
+/// Called by the SPC menu on the server, using the same private socket as file commands.
 pub async fn signal(ascii: bool, scope: &str) -> Result<()> {
     use crate::files::{socket_path, wire};
     let scope = scope.as_bytes();

@@ -6,6 +6,9 @@ scroll_mode_sync false
 show_setup_screen false
 show_startup_tips false
 show_release_notes false
+hidden_bars_notification false
+mode_hints_when_bars_hidden false
+load_plugins {}
 
 ui {
     pane_frames {
@@ -30,14 +33,6 @@ themes {
     }
 }
 
-plugins {
-    erhu-spc location="zellij:erhu-spc"
-}
-
-load_plugins {
-    "erhu-spc"
-}
-
 keybinds clear-defaults=true {
     entersearch {
         bind "Enter" { SwitchToMode "Search"; Search "Up"; }
@@ -48,13 +43,5 @@ keybinds clear-defaults=true {
         bind "p" { Search "Up"; }
         bind "/" { SearchInput 0; SwitchToMode "EnterSearch"; }
         bind "Esc" "Ctrl c" "Ctrl d" { ScrollToBottom; SwitchToMode "Locked"; }
-    }
-    shared_except "entersearch" "search" {
-        bind "Ctrl d" {
-            MessagePlugin "erhu-spc" {
-                name "bind-spc"
-            }
-            SwitchToMode "Locked"
-        }
     }
 }

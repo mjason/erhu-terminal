@@ -11,7 +11,7 @@ use crossterm::{execute, queue};
 
 use crate::{Snapshot, cache, gib};
 
-pub fn show(once: bool) -> Result<()> {
+pub fn start_sampler() -> Result<()> {
     let pid = i32::try_from(std::process::id())?;
     thread::Builder::new()
         .name("erhu-metrics".into())
@@ -24,6 +24,11 @@ pub fn show(once: bool) -> Result<()> {
             }
         })?;
 
+    Ok(())
+}
+
+pub fn show(once: bool) -> Result<()> {
+    start_sampler()?;
     if once || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return print_once();
     }

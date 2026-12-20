@@ -192,12 +192,12 @@ impl Screen {
         }
     }
     fn client_has_focused_popup(&self, client_id: ClientId) -> bool {
-        self.tabs
+        self.erhu_menus.contains_key(&client_id) || self.tabs
             .values()
             .any(|tab| tab.has_focused_popup_for_client(client_id))
     }
-    fn report_popup_state(&self, client_id: ClientId) {
-        let takes_all_keys = self
+    pub(super) fn report_popup_state(&self, client_id: ClientId) {
+        let takes_all_keys = self.erhu_menus.contains_key(&client_id) || self
             .tabs
             .values()
             .any(|tab| tab.focused_popup_takes_all_keys(client_id));

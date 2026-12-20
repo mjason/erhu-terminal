@@ -529,6 +529,7 @@ mod tests {
         let mut view = View {
             session: "main".into(),
             active_tab_id: 1,
+            external_status: false,
             bar_row: Some(24),
             spc_pane: None,
             tabs: dirs

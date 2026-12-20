@@ -34,12 +34,11 @@ erhu --version
 
 ```sh
 sudo apt-get install build-essential cmake pkg-config libssl-dev libsqlite3-dev
-rustup target add wasm32-wasip1
 cargo build --release --locked -p erhu
 ./install.sh
 ```
 
-`cargo build` 会同时构建内嵌的 SPC 插件。`./scripts/package-release.sh` 将当前平台的构建打包到 `target/dist/`，并生成 SHA-256 校验文件。
+`cargo build` 会直接编译 Rust SPC 菜单，无需 WASM 构建目标。`./scripts/package-release.sh` 将当前平台的构建打包到 `target/dist/`，并生成 SHA-256 校验文件。
 
 ## 配置服务端授权
 

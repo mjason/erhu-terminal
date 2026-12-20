@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub use cache::{run_worker, status_detail, status_summary};
-pub use tui::show;
+pub use cache::{status_detail, status_summary};
+pub use tui::{show, start_sampler};
 
 #[derive(Default, Serialize, Deserialize)]
 struct Snapshot {

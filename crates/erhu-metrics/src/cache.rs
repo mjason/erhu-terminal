@@ -70,7 +70,6 @@ fn is_alive(pid: i32) -> bool {
 }
 
 fn path() -> PathBuf {
-    // Zellij mounts the Erhu distribution's temporary directory as /tmp in WASI.
     let uid = unsafe { libc::getuid() };
     std::env::temp_dir()
         .join(format!("erhu-{uid}"))
@@ -98,7 +97,7 @@ fn directory() -> Result<PathBuf> {
 
 fn publish(dir: &Path, snapshot: &Snapshot) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    // The WASI status bar only reads the two bounded header lines.
+    // The native status stream only reads the two bounded header lines.
     writeln!(file, "{}\n{}", now(), snapshot.summary())?;
     serde_json::to_writer(file.as_file_mut(), snapshot)?;
     file.persist(dir.join("snapshot"))?;

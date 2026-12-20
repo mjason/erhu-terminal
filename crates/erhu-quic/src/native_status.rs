@@ -48,28 +48,25 @@ pub(crate) struct Channel {
 }
 
 impl Channel {
+    pub fn external_status(&self) -> bool {
+        self.first.external_status
+    }
+
     pub async fn negotiate(listener: UnixListener, connection: &Connection) -> Result<Self> {
         timeout(Duration::from_secs(6), async {
             let (socket, _) = listener.accept().await?;
             let mut source = Source::new(socket);
-            let mut layout_deadline = None;
             loop {
-                let line = match layout_deadline {
-                    Some(deadline) => tokio::time::timeout_at(deadline, source.lines.next_line())
-                        .await
-                        .context("current layout uses the embedded bar")??,
-                    None => source.lines.next_line().await?,
-                }
-                .context("status source closed")?;
+                let line = source
+                    .lines
+                    .next_line()
+                    .await?
+                    .context("status source closed")?;
                 if let LocalEvent::View(first) = serde_json::from_str(&line)? {
-                    // On a cold start the first frame can precede the status plugin.
-                    // Bound the grace period for custom layouts with no native bar.
-                    if first.bar_row.is_none() {
-                        layout_deadline.get_or_insert_with(|| {
-                            tokio::time::Instant::now() + Duration::from_millis(350)
-                        });
-                        continue;
-                    }
+                    ensure!(
+                        first.external_status || first.bar_row.is_some(),
+                        "current layout uses the terminal bar"
+                    );
                     let (send, recv) = connection.open_bi().await?;
                     stream::prioritize_interactive(&send)?;
                     source.command(LocalCommand::Enable).await?;

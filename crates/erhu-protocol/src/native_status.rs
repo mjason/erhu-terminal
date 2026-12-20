@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 // CliAssets forwards terminal program and version to the exact Zellij client.
 // Only pass a private bridge directory name across that boundary.
+pub const EXTERNAL_PROGRAM: &str = "erhu-external-status-v1";
 pub const PROGRAM: &str = "erhu-native-status-v1";
 pub fn runtime_directory(uid: u32) -> PathBuf {
     let mut hash = DefaultHasher::new();
@@ -44,6 +45,8 @@ pub enum TabActivityState {
 pub struct View {
     pub session: String,
     pub active_tab_id: u64,
+    #[serde(default)]
+    pub external_status: bool,
     pub bar_row: Option<usize>,
     #[serde(default)]
     pub spc_pane: Option<u32>,

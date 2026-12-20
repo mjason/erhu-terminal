@@ -291,5 +291,8 @@ features = [
 ]
 default-features = false
 
+[dependencies.erhu-spc]
+path = "../../crates/erhu-spc"
+
 [dependencies.erhu-protocol]
 path = "../../crates/erhu-protocol"

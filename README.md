@@ -17,15 +17,14 @@ curl -fsSL https://github.com/mjason/erhu-terminal/releases/latest/download/get-
 | `erhu` | 单一可执行文件。运行 Zellij distribution，分发 `service` 和 `connect`。 |
 | `erhu-protocol` | 无第三方依赖的帧头和消息编码。 |
 | `erhu-quic` | Quinn、TLS、令牌认证、远程终端转发。 |
-| `erhu-spc` | 编译进 distribution 的 Zellij WASM 插件，提供 Space 菜单。 |
+| `erhu-spc` | Rust 菜单、终端标签栏和会话管理界面。 |
 | `erhu-tty` | Unix TTY、PTY、窗口大小和本地终端模式恢复。 |
 
 ## 构建
 
-使用 Rust 2024 edition 和 Cargo resolver 3。默认构建内嵌 Zellij，并自动将 Erhu 的 Space 菜单编译成 WASM。Linux 完整构建需要 pkg-config 和 OpenSSL、SQLite 的开发库，例如 Debian/Ubuntu 的 `libssl-dev` 和 `libsqlite3-dev`。嵌入层关闭了 Zellij 的可选桌面终端和 Web 服务。
+使用 Rust 2024 edition 和 Cargo resolver 3。默认构建内嵌 Zellij 和 Rust 编写的 SPC 菜单。Linux 完整构建需要 pkg-config 和 OpenSSL、SQLite 的开发库，例如 Debian/Ubuntu 的 `libssl-dev` 和 `libsqlite3-dev`。嵌入层关闭了 Zellij 的可选桌面终端和 Web 服务。
 
 ```sh
-rustup target add wasm32-wasip1
 cargo build --locked    # 完整 erhu
 cargo check-fast        # 检查 CLI 和 QUIC 路径，跳过编译 Zellij
 cargo test-fast         # 检查并测试 protocol、QUIC、TTY crates
@@ -36,9 +35,9 @@ cargo fmt --all --check
 
 ## Erhu 主题和 SPC 菜单
 
-新会话默认使用 Erhu 深色主题。底栏左侧显示标签编号、前台进程图标和名称，右侧显示资源摘要、SPC 快捷键及会话名。窄窗口优先保留快捷键提示。默认标签名随前台进程更新，手动设置的名称会保留。图标使用 Nerd Font，可在 [layout.kdl](crates/erhu/assets/layout.kdl) 将 `tab_process_icons` 改为 `"ascii"`。配色可在 [config.kdl](crates/erhu/assets/config.kdl) 调整。
+新会话默认使用 Erhu 深色主题。支持原生 UI 的客户端通过[状态协议](docs/native-status.md)获取标签、前台进程和资源指标。普通终端由 Rust 直接绘制可点击的标签、快捷键提示和会话名。两类客户端可以连接同一会话。
 
-内嵌 WASM 基于 [zjstatus v0.25.0](https://github.com/dj95/zjstatus/releases/tag/v0.25.0)，应用 [Erhu 补丁](crates/erhu/assets/vendor/zjstatus-erhu.patch) 后执行 `cargo +stable build --locked --release --target wasm32-wasip1 --bin zjstatus` 即可重建。日常构建直接使用随源码提供的 WASM。上游 [MIT 许可证](crates/erhu/assets/vendor/zjstatus.LICENSE) 随源码提供。
+默认布局只创建终端窗格，配置中的 `load_plugins {}` 清空了 Zellij 的后台插件列表。构建无需 WASM 工具链。升级时检查自定义配置和布局，删除旧的插件加载项与 Ctrl-D 管道绑定。已运行的会话需要重建才能切换到新布局，请先保存工作。
 
 **按一次 `Ctrl-D` 打开右下角的 SPC 菜单**。默认的 Erhu 快捷键都从此进入。菜单关闭后，按键继续传给终端程序。默认绑定占用 `Ctrl-D`，包括 shell 原本用来输入 EOF 的场景。下表中的 `SPC` 指这次 `Ctrl-D`。
 
@@ -65,7 +64,7 @@ cargo fmt --all --check
 
 ## 资源监控
 
-底栏右侧显示 CPU、系统内存和可用的 NVIDIA GPU 利用率。空间不足时先隐藏资源摘要。按 `Ctrl-D`、`m` 打开浮动监控面板，查看每个逻辑 CPU 的利用率、内存和逐卡 GPU 指标。上下键或 `j`、`k` 滚动，`Esc` 或 `q` 关闭。也可以直接运行 `erhu stats`，或者用 `erhu stats --once` 打印一份快照。
+原生客户端可订阅 CPU、系统内存和可用的 NVIDIA GPU 利用率。按 `Ctrl-D`、`m` 打开浮动监控面板，查看每个逻辑 CPU 的利用率、内存和逐卡 GPU 指标。上下键或 `j`、`k` 滚动，`Esc` 或 `q` 关闭。也可以直接运行 `erhu stats`，或者用 `erhu stats --once` 打印一份快照。
 
 运行中的会话在同一用户的临时目录共用每秒更新的快照。Linux 通过 `/proc` 采集 CPU 和内存，有 NVIDIA 驱动时动态加载 NVML。没有独立显存指标的 NVIDIA GB10 显示共享系统内存。macOS 使用 Mach 接口提供每核 CPU 和内存，Apple Silicon 标记为统一内存。macOS 目前没有 GPU 利用率采集。通过 SSH 或 QUIC 打开远端会话时，监控显示远端机器的指标。
 
@@ -77,18 +76,7 @@ cargo fmt --all --check
 
 菜单底部显示当前选中操作的说明。可以按显示的快捷键、用鼠标选择，或用上下方向键移动后按 `Enter`。在方向焦点子菜单里，`h/j/k/l` 直接执行操作。按 `Backspace` 或左方向键返回上一级，按 `Esc`、`Space` 或再按一次 `Ctrl-D` 关闭菜单。
 
-菜单标签和键位提示使用英文。说明文字支持通过 Zellij 插件配置覆盖，缺省时显示英文。例如在 Erhu 的 `config.kdl` 中加入：
-
-```kdl
-plugins {
-    erhu-spc location="zellij:erhu-spc" {
-        description.panes "管理分屏和终端窗格。"
-        description.split-right "在当前窗格右侧打开新终端。"
-    }
-}
-```
-
-可覆盖的说明键位于 [descriptions.rs](crates/erhu-spc/src/descriptions.rs)。说明的语言可按配置选择。
+终端菜单默认使用英文，Rust 接口 `SpaceMenu::set_descriptions` 支持按 [说明键](crates/erhu-spc/src/descriptions.rs) 覆盖说明。原生客户端可按快捷键路径本地化。
 
 ## 安装和部署
 
@@ -154,9 +142,32 @@ erhu connect server.example.com work --name macbook --ca ca.pem \
 
 Swift 客户端使用 Network.framework 和 SwiftTerm，通过同一连接接收终端和文件操作。支持原生底栏的客户端可独立协商标签快照和点击切换，混连布局及测试向量见[原生状态栏协议](docs/native-status.md)。接入见 [远程协议 erhu/2](docs/remote-protocol.md)。持续输出时的输入发送、ANSI 解析、绘制调度和验收见 [客户端低延迟接入](docs/remote-protocol.md#持续输出时的交互延迟)。
 
+### SwiftUI 独立状态栏
+
+新版客户端可将 SwiftTerm 和原生标签栏上下排列。先扣除 SwiftUI 工具栏、标签栏、安全区和内边距，再按实际终端视图计算整列和整行。**终端能放 40 行就上报 40 行，最后一行也能显示命令和接收鼠标。**
+
+1. 在 `AttachWithCapabilities`（27）和每次 `Resume`（33）的 UInt32 大端掩码里，保留已有能力并加上 `0x01 | 0x20`。只请求独立状态栏是 `0x21`，原来请求全部五项的 `0x1F` 变为 `0x3F`。恢复连接仍须带 `0x04` 和恢复 ID。
+2. 读取 `ReadyWithCapabilities`（28）的前四字节，按服务端确认的位决定布局。首份完整快照到达后显示原生栏。握手和首帧之间可先为 SwiftUI 预留视图高度，避免重复调整终端。
+3. `Resize`（5）和接管 `Takeover`（13）沿用同一尺寸规则。切换布局后按实际视图重新计算，仅在行列变化时发送。点击原生标签发 `SelectTab`（30），终端鼠标坐标无需偏移。
+
+| 服务端确认的位 | SwiftUI 和 SwiftTerm 的处理 |
+| --- | --- |
+| 同时有 `0x01` 和 `0x20` | 状态栏独立布局。`barRow` 为 `null` 属于正常状态，保留原生栏。SwiftTerm 网格和上报尺寸均为实际内容行数。 |
+| 只有 `0x01`，没有 `0x20` | 沿用旧版保留行逻辑。内容可见 40 行时网格和上报尺寸为 41 行。收到确认后按需补发一次 Resize，按 `barRow` 定位，行号为空时撤下覆盖层。 |
+| 没有 `0x01` | 隐藏 SwiftUI 状态栏，按扩展后的终端视图上报尺寸，由服务端绘制终端底栏。 |
+
+```swift
+// enabled 是从 ReadyWithCapabilities 读出并转为主机字节序的 UInt32
+let nativeStatus = (enabled & 0x01) != 0
+let externalStatus = (enabled & 0x21) == 0x21
+let gridRows = visibleTerminalRows + (nativeStatus && !externalStatus ? 1 : 0)
+```
+
+同一标签混连时，服务端先按连接扣除需要的底栏行，再取最小内容尺寸。例如 40 行的独立原生客户端与 30 行的普通终端共享 29 行内容。普通终端断开后恢复 40 行。客户端始终上报自己的可用尺寸，避免把共享尺寸回传后锁死窗口大小。
+
 ## 版本更新
 
-Erhu 把 Zellij、默认布局和插件一起编进单个二进制。每次更新从选定的 Git 版本构建，或安装该版本的发行包。在仓库根目录执行：
+Erhu 把 Zellij、默认布局和菜单一起编进单个二进制。每次更新从选定的 Git 版本构建，或安装该版本的发行包。在仓库根目录执行：
 
 ```sh
 cargo build --release --locked -p erhu

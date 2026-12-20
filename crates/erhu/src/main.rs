@@ -30,7 +30,6 @@ fn main() -> ExitCode {
                 .expect("stats command");
             erhu_metrics::show(args.get_flag("once")).map(|()| 0)
         }
-        Some("__stats-worker") => run_stats_worker(args),
         Some("__file") => shell_file(args),
         Some("__input-method") => input_method_signal(args),
         Some("sessions") => {
@@ -56,15 +55,6 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn run_stats_worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<i32> {
-    let pid = args
-        .next()
-        .and_then(|pid| pid.to_str()?.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("missing metrics owner PID"))?;
-    erhu_metrics::run_worker(pid)?;
-    Ok(0)
 }
 
 fn input_method_signal(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<i32> {
@@ -133,6 +123,7 @@ async fn run_service(mut args: ArgMatches) -> Result<i32> {
         token_file: required(&mut args, "token-file"),
     };
     zellij_utils::distribution::set_distribution(distribution()?)?;
+    erhu_metrics::start_sampler()?;
     erhu_quic::serve(config, std::env::current_exe()?, running_sessions).await?;
     Ok(0)
 }

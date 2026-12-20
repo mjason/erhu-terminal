@@ -16,11 +16,12 @@ pub enum Origin {
 }
 
 pub fn bridge_name<'a>(program: &str, version: &'a str) -> Option<&'a str> {
-    if matches!(program, TERMINAL_PROGRAM | crate::native_status::PROGRAM)
-        && version.strip_prefix("c-").is_some_and(|id| {
-            !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
-        })
-    {
+    if matches!(
+        program,
+        TERMINAL_PROGRAM | crate::native_status::PROGRAM | crate::native_status::EXTERNAL_PROGRAM
+    ) && version.strip_prefix("c-").is_some_and(|id| {
+        !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+    }) {
         Some(version)
     } else {
         None

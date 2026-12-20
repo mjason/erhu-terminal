@@ -1,111 +1,57 @@
-use std::collections::BTreeMap;
-
+use super::{Effect, Session};
 use erhu_protocol::MAIN_SESSION;
-use zellij_tile::prelude::*;
+use zellij_utils::data::{BareKey, Mouse, PaneInfo, TabInfo};
 
 use crate::descriptions::{Description, Descriptions};
-use crate::input_method::InputMethod;
-use crate::sizes::{WIDTH, height};
+use crate::sizes::height;
 use crate::tui;
 
-fn spc_key() -> KeyWithModifier {
-    KeyWithModifier::new(BareKey::Char('d')).with_ctrl_modifier()
-}
-
 #[derive(Default)]
-struct SpaceMenu {
+pub struct SpaceMenu {
     page: Page,
     selected: usize,
-    tabs: Vec<TabInfo>,
-    panes: PaneManifest,
+    pub tabs: Vec<TabInfo>,
+    pub panes: Vec<PaneInfo>,
     sessions: Vec<(String, bool)>,
     managed_sessions: Vec<Session>,
     pending_session: Option<Session>,
     session_status: Option<String>,
-    session_refresh_pending: bool,
+    pub effect: Option<Effect>,
     from_spc: bool,
-    standalone: bool,
+
     descriptions: Descriptions,
-    popup_height: usize,
+
     rendered: Option<(tui::Layout, Vec<Command>)>,
-    input_method: InputMethod,
 }
 
-register_plugin!(SpaceMenu);
-
-impl ZellijPlugin for SpaceMenu {
-    fn load(&mut self, configuration: BTreeMap<String, String>) {
-        self.from_spc = configuration
-            .get("session_manager")
-            .is_none_or(|v| v != "true");
-        self.standalone = configuration.get("standalone").is_some_and(|v| v == "true");
-        let initial = configuration
-            .get("native_spc_panel")
-            .and_then(|key| Page::panel(key));
-        self.descriptions = Descriptions::from_configuration(configuration);
-        if let Some(page) = initial {
-            self.open(page);
-        }
-        if !self.from_spc {
-            self.page = Page::ManageSessions;
-            self.refresh_sessions();
-            self.schedule_session_refresh();
-        }
-        self.popup_height = height(self.entries().len());
-        subscribe(&[
-            EventType::Key,
-            EventType::Mouse,
-            EventType::Timer,
-            EventType::TabUpdate,
-            EventType::PaneUpdate,
-            EventType::RunCommandResult,
-            EventType::BeforeClose,
-        ]);
-        if self.from_spc {
-            self.input_method.open();
+impl SpaceMenu {
+    pub fn new(panel: &str) -> Self {
+        Self {
+            page: Page::panel(panel).unwrap_or_default(),
+            from_spc: true,
+            ..Self::default()
         }
     }
-
-    fn update(&mut self, event: Event) -> bool {
-        match event {
-            Event::TabUpdate(tabs) => {
-                self.tabs = tabs;
-                let visible = matches!(self.page, Page::TabsList | Page::PanesList);
-                if visible {
-                    self.resize_popup();
-                }
-                visible
-            }
-            Event::PaneUpdate(panes) => {
-                self.panes = panes;
-                if self.page == Page::PanesList {
-                    self.resize_popup();
-                    true
-                } else {
-                    false
-                }
-            }
-            Event::Key(key) if key == spc_key() => {
-                self.close();
-                false
-            }
-            Event::Key(key) if key.has_no_modifiers() => self.key(key.bare_key),
-            Event::Mouse(mouse) => self.mouse(mouse),
-            Event::Timer(_) => self.refresh_session_page(),
-            Event::RunCommandResult(code, _, _, context) => {
-                self.input_method.register(code, &context)
-            }
-            Event::BeforeClose => {
-                self.input_method.close();
-                false
-            }
-            _ => false,
-        }
+    pub fn set_descriptions(&mut self, values: std::collections::BTreeMap<String, String>) {
+        self.descriptions = Descriptions::from_configuration(values);
     }
-
-    fn render(&mut self, rows: usize, cols: usize) {
+    pub fn wants_sessions(&self) -> bool {
+        matches!(self.page, Page::SessionsList | Page::ManageSessions)
+    }
+    pub fn sessions(&mut self, sessions: Vec<Session>) {
+        self.sessions = sessions
+            .iter()
+            .filter(|s| s.running)
+            .map(|s| (s.name.clone(), s.current))
+            .collect();
+        self.managed_sessions = sessions;
+    }
+    pub fn height(&self) -> usize {
+        height(self.entries().len())
+    }
+    pub fn render(&mut self, rows: usize, cols: usize) -> String {
         if rows == 0 || cols == 0 {
-            return;
+            return String::new();
         }
         let entries = self.entries();
         let selected = self.selected.min(entries.len().saturating_sub(1));
@@ -151,23 +97,11 @@ impl ZellijPlugin for SpaceMenu {
                 selected,
             ),
         };
-        print!("{}", self.input_method.mark(output));
         self.rendered = Some((layout, entries.iter().map(|entry| entry.command).collect()));
-    }
-}
-
-impl SpaceMenu {
-    fn resize_popup(&mut self) {
-        let count = self.entries().len();
-        self.selected = self.selected.min(count.saturating_sub(1));
-        let height = height(count);
-        if self.from_spc && height != self.popup_height {
-            self.popup_height = height;
-            set_popup_size(WIDTH, height);
-        }
+        output
     }
 
-    fn mouse(&mut self, mouse: Mouse) -> bool {
+    pub fn mouse(&mut self, mouse: Mouse) -> bool {
         match mouse {
             Mouse::LeftClick(row, col) => {
                 let command = self.rendered.as_ref().and_then(|(layout, commands)| {
@@ -190,7 +124,7 @@ impl SpaceMenu {
         }
     }
 
-    fn key(&mut self, key: BareKey) -> bool {
+    pub fn key(&mut self, key: BareKey) -> bool {
         match (self.page, key) {
             (Page::ManageSessions, BareKey::Char('x') | BareKey::Delete) => {
                 if let Some(session) = self.managed_sessions.get(self.selected).cloned() {
@@ -205,11 +139,6 @@ impl SpaceMenu {
                     return true;
                 }
                 return false;
-            }
-            (Page::ManageSessions, BareKey::Char('r')) => {
-                self.refresh_sessions();
-                self.resize_popup();
-                return true;
             }
             (
                 Page::ConfirmSessionAction,
@@ -261,162 +190,60 @@ impl SpaceMenu {
                 true
             }
             Command::FocusSession(index) => {
-                self.input_method.close();
                 if let Some((name, false)) = self.sessions.get(index) {
-                    switch_session(Some(name));
+                    self.effect = Some(Effect::Switch(name.clone()));
+                } else {
+                    self.close();
                 }
-                close_self();
                 false
             }
             Command::OpenManagedSession(index) => {
-                self.input_method.close();
-                if let Some(session) = self.managed_sessions.get(index)
-                    && !session.current
-                {
-                    if self.standalone {
-                        switch_session_and_close_current(&session.name, None, None);
-                        return false;
-                    }
-                    switch_session(Some(&session.name));
+                if let Some(session) = self.managed_sessions.get(index).filter(|s| !s.current) {
+                    self.effect = Some(Effect::Switch(session.name.clone()));
+                } else {
+                    self.close();
                 }
-                self.close();
                 false
             }
-            Command::CancelSessionAction => {
-                self.return_to_session_list();
-                self.resize_popup();
-                true
-            }
-            Command::ExecuteSessionAction => {
-                let Some(session) = self.pending_session.clone() else {
-                    return false;
-                };
-                let result = session.finish();
-                self.return_to_session_list();
-                match result {
-                    Ok(()) if session.current => return false,
-                    Ok(()) => {
-                        self.managed_sessions
-                            .retain(|entry| entry.name != session.name);
-                    }
-                    Err(error) => {
-                        self.refresh_sessions();
-                        self.session_status = Some(error);
+            Command::CancelSessionAction | Command::ExecuteSessionAction => {
+                if let Some(target) = self.pending_session.take() {
+                    self.selected = self
+                        .managed_sessions
+                        .iter()
+                        .position(|s| s.name == target.name)
+                        .unwrap_or_default();
+                    if matches!(command, Command::ExecuteSessionAction) {
+                        self.effect = Some(Effect::Remove(target));
                     }
                 }
-                self.resize_popup();
+                self.page = Page::ManageSessions;
                 true
             }
-            command => {
-                // A switch or detach can move the client away before Zellij unloads this popup.
-                self.input_method.close();
-                command.run(&self.tabs);
-                close_self();
+            Command::Run(path) => {
+                self.effect = Some(Effect::Run(path));
+                false
+            }
+            Command::FocusTab(id) => {
+                self.effect = Some(Effect::Tab(id));
+                false
+            }
+            Command::FocusPane(id) => {
+                self.effect = Some(Effect::Pane(id));
                 false
             }
         }
     }
-
     fn open(&mut self, page: Page) {
-        if page == Page::SessionsList {
-            self.refresh_switch_list();
-        }
-        if page == Page::ManageSessions {
-            self.refresh_sessions();
-        }
         self.page = page;
         self.selected = 0;
         self.rendered = None;
-        self.resize_popup();
-        self.schedule_session_refresh();
+        self.session_status = None;
     }
-
-    fn schedule_session_refresh(&mut self) {
-        if !self.session_refresh_pending
-            && matches!(self.page, Page::SessionsList | Page::ManageSessions)
-        {
-            self.session_refresh_pending = true;
-            set_timeout(1.0);
-        }
-    }
-
-    fn refresh_session_page(&mut self) -> bool {
-        self.session_refresh_pending = false;
-        match self.page {
-            Page::SessionsList => self.refresh_switch_list(),
-            Page::ManageSessions => {
-                // Keep feedback from the last action during a background refresh.
-                let status = self.session_status.take();
-                self.refresh_sessions();
-                self.session_status = status.or(self.session_status.take());
-            }
-            _ => return false,
-        }
-        self.resize_popup();
-        self.schedule_session_refresh();
-        true
-    }
-
-    fn refresh_switch_list(&mut self) {
-        if let Ok(snapshot) = get_session_list() {
-            let sessions: Vec<_> = snapshot
-                .live_sessions
-                .into_iter()
-                .map(|session| (session.name, session.is_current_session))
-                .collect();
-            if let Some((name, _)) = self.sessions.get(self.selected)
-                && let Some(index) = sessions.iter().position(|(other, _)| other == name)
-            {
-                self.selected = index;
-            }
-            self.sessions = sessions;
-            self.rendered = None;
-        }
-    }
-
     fn close(&mut self) {
-        self.input_method.close();
-        if self.standalone {
-            quit_zellij();
-        } else {
-            close_self();
-        }
+        self.effect = Some(Effect::Close);
     }
-
-    fn refresh_sessions(&mut self) {
-        self.rendered = None;
-        match Session::list(self.standalone) {
-            Ok(sessions) => {
-                if let Some(selected) = self.managed_sessions.get(self.selected)
-                    && let Some(index) = sessions
-                        .iter()
-                        .position(|session| session.name == selected.name)
-                {
-                    self.selected = index;
-                }
-                self.managed_sessions = sessions;
-                self.session_status = None;
-            }
-            Err(error) => {
-                self.managed_sessions.clear();
-                self.session_status = Some(error);
-            }
-        }
-    }
-
-    fn return_to_session_list(&mut self) {
-        self.selected = self
-            .pending_session
-            .take()
-            .and_then(|pending| {
-                self.managed_sessions
-                    .iter()
-                    .position(|session| session.name == pending.name)
-            })
-            .unwrap_or_default();
-        self.page = Page::ManageSessions;
-        self.rendered = None;
-        self.schedule_session_refresh();
+    pub fn feedback(&mut self, status: String) {
+        self.session_status = Some(status);
     }
 
     fn entries(&self) -> Vec<Entry> {
@@ -543,12 +370,8 @@ impl SpaceMenu {
                 })
                 .collect(),
             PanesList => self
-                .tabs
+                .panes
                 .iter()
-                .find(|tab| tab.active)
-                .and_then(|tab| self.panes.panes.get(&tab.position))
-                .into_iter()
-                .flatten()
                 .filter(|pane| !pane.is_plugin && !pane.is_suppressed)
                 .enumerate()
                 .map(|(index, pane)| {
@@ -557,7 +380,7 @@ impl SpaceMenu {
                         &pane.title,
                         pane.is_focused,
                         Description::FocusPane,
-                        FocusPane(PaneId::Terminal(pane.id)),
+                        FocusPane(pane.id),
                     )
                 })
                 .collect(),
@@ -617,60 +440,12 @@ impl Page {
     }
 }
 
-#[derive(Clone)]
-struct Session {
-    name: String,
-    running: bool,
-    current: bool,
-}
-
 impl Session {
-    fn list(hide_current: bool) -> Result<Vec<Self>, String> {
-        let snapshot = get_session_list()?;
-        let mut running: Vec<_> = snapshot
-            .live_sessions
-            .into_iter()
-            .filter(|session| !(hide_current && session.is_current_session))
-            .map(|session| Self {
-                name: session.name,
-                current: session.is_current_session,
-                running: true,
-            })
-            .collect();
-        let mut exited: Vec<_> = snapshot
-            .resurrectable_sessions
-            .into_iter()
-            .map(|(name, _)| Self {
-                name,
-                running: false,
-                current: false,
-            })
-            .collect();
-        running.sort_by(|a, b| a.name.cmp(&b.name));
-        exited.sort_by(|a, b| a.name.cmp(&b.name));
-        running.extend(exited);
-        Ok(running)
-    }
-
     fn confirmation(&self) -> String {
         if self.running {
             format!("Stop {} and end its running programs?", self.name)
         } else {
             format!("Permanently delete the saved session {}?", self.name)
-        }
-    }
-
-    fn finish(&self) -> Result<(), String> {
-        if !Self::list(false)?
-            .iter()
-            .any(|other| other.name == self.name && other.running == self.running)
-        {
-            return Err("Session state changed. Select the session again.".into());
-        }
-        if self.running {
-            kill_sessions(&[&self.name])
-        } else {
-            delete_dead_session(&self.name)
         }
     }
 }
@@ -722,33 +497,10 @@ impl Entry {
 enum Command {
     Menu(Page),
     Run(&'static str),
-    FocusPane(PaneId),
+    FocusPane(u32),
     FocusTab(usize),
     FocusSession(usize),
     OpenManagedSession(usize),
     CancelSessionAction,
     ExecuteSessionAction,
-}
-
-impl Command {
-    fn run(self, tabs: &[TabInfo]) {
-        match self {
-            Self::Menu(_)
-            | Self::FocusSession(_)
-            | Self::OpenManagedSession(_)
-            | Self::CancelSessionAction
-            | Self::ExecuteSessionAction => unreachable!("handled by the menu"),
-            Self::Run(path) => crate::actions::run(path),
-            Self::FocusPane(pane) => focus_pane_with_id(pane, false, false),
-            Self::FocusTab(id) => {
-                if let Some(tab) = tabs.iter().find(|tab| tab.tab_id == id) {
-                    switch_tab_to(tab.position as u32 + 1);
-                }
-            }
-        }
-    }
-}
-
-pub fn start() {
-    main();
 }

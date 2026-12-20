@@ -249,7 +249,9 @@ impl Frame {
 
     fn begin_row(&mut self) {
         self.row += 1;
-        let _ = write!(self.output, "\x1b[{};1H", self.row);
+        if self.row > 1 {
+            self.output.push('\n');
+        }
     }
 }
 
@@ -267,7 +269,8 @@ impl Line<'_> {
         if self.width == 0 || text.is_empty() {
             return;
         }
-        let text = prefix(text, self.width);
+        let clean = text.replace(char::is_control, " ");
+        let text = prefix(&clean, self.width);
         self.width -= text.width();
         let weight = if bold { 1 } else { 22 };
         let _ = write!(
@@ -295,7 +298,7 @@ fn prefix(text: &str, width: usize) -> &str {
     &text[..end]
 }
 
-fn clip(text: &str, width: usize) -> String {
+pub(crate) fn clip(text: &str, width: usize) -> String {
     if text.width() <= width {
         text.to_owned()
     } else if width == 0 {
@@ -377,7 +380,7 @@ mod tests {
         let output = render(layout, "Commands", false, &items, 1);
         assert!(output.contains("Commands") && output.contains("切换当前会话的标签"));
         assert!(!output.contains("Split a pane"));
-        assert!(output.contains("\x1b[5;1H") && output.contains("╰"));
+        assert!(output.lines().count() >= 5 && output.contains("╰"));
         assert_eq!(layout.item_at(4, 4), Some(1));
     }
 }

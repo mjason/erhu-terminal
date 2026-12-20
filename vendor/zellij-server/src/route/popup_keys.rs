@@ -180,6 +180,11 @@ pub(crate) fn key_dispatch(
     has_focused_popup: bool,
     popup_takes_all_keys: bool,
 ) -> Vec<PopupKeyAction> {
+    if !has_focused_popup && !in_key_passthrough && *current_mode == InputMode::Locked
+        && *key == KeyWithModifier::new(BareKey::Char('d')).with_ctrl_modifier()
+    {
+        return vec![key_to_popup(key, raw_bytes, is_kitty_keyboard_protocol)];
+    }
     if has_focused_popup
         && (in_key_passthrough || popup_takes_all_keys || always_reaches_popup(key))
     {

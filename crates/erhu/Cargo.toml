@@ -7,9 +7,10 @@ license.workspace = true
 
 [features]
 default = ["embedded-zellij"]
-embedded-zellij = ["dep:zellij", "dep:zellij-utils"]
+embedded-zellij = ["dep:erhu-spc", "dep:zellij", "dep:zellij-utils"]
 
 [dependencies]
+erhu-spc = { path = "../erhu-spc", optional = true }
 anyhow.workspace = true
 clap.workspace = true
 erhu-metrics = { path = "../erhu-metrics" }

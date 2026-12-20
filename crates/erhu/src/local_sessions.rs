@@ -2,24 +2,9 @@ use anyhow::Result;
 
 #[cfg(feature = "embedded-zellij")]
 pub(super) fn open_sessions() -> Result<i32> {
-    use std::os::unix::process::CommandExt;
-
-    let mut command = std::process::Command::new(std::env::current_exe()?);
-    if std::env::var_os("ZELLIJ_PANE_ID").is_some() {
-        command.args([
-            "action",
-            "launch-or-focus-plugin",
-            "--floating",
-            "--move-to-focused-tab",
-            "--configuration",
-            "session_manager=true",
-            "--",
-            "zellij:erhu-spc-menu",
-        ]);
-    } else {
-        command.args(["--new-session-with-layout", "erhu-sessions"]);
-    }
-    Err(command.exec().into())
+    zellij_utils::distribution::set_distribution(distribution()?)?;
+    erhu_spc::sessions()?;
+    Ok(0)
 }
 
 #[cfg(not(feature = "embedded-zellij"))]
@@ -30,9 +15,6 @@ pub(super) fn open_sessions() -> Result<i32> {
 #[cfg(feature = "embedded-zellij")]
 pub(super) fn run_zellij() -> Result<i32> {
     protect_main_session()?;
-    let executable = std::env::current_exe()?;
-    // The Zellij server has not started any threads. Its WASI plugins inherit this path.
-    unsafe { std::env::set_var("ERHU_EXECUTABLE", executable) };
     if let Some(path) = std::env::var_os(erhu_quic::session_status::SOCKET_ENV) {
         // The attach process has not started any threads yet. Keep the private
         // reporting socket out of servers and shells it may subsequently spawn.
@@ -108,17 +90,7 @@ pub(super) fn distribution() -> Result<zellij::Distribution> {
         .with_layout(zellij::DistributionLayout::new(
             "erhu",
             include_str!("../assets/layout.kdl"),
-        ))
-        .with_layout(zellij::DistributionLayout::new(
-            "erhu-sessions",
-            include_str!("../assets/sessions.kdl"),
-        ))
-        .with_plugin("erhu-spc", include_bytes!(env!("ERHU_SPC_LAUNCHER_WASM")))
-        .with_plugin("erhu-spc-menu", include_bytes!(env!("ERHU_SPC_WASM")))
-        .with_plugin(
-            "zjstatus",
-            include_bytes!("../assets/vendor/zjstatus-v0.25.0-erhu.wasm"),
-        ))
+        )))
 }
 
 #[cfg(not(feature = "embedded-zellij"))]

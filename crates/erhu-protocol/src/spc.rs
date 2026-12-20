@@ -1,4 +1,4 @@
-//! The order and shortcut paths are shared by the WASM menu and native clients.
+//! The order and shortcut paths are shared by the terminal menu and native clients.
 //! Only leaves may be dispatched. No part of a shortcut is sent to a PTY.
 pub const ITEMS: &[(&str, &str)] = &[
     ("s", "Split below"),

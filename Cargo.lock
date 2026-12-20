@@ -863,12 +863,13 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "erhu"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "clap",
  "erhu-metrics",
  "erhu-quic",
+ "erhu-spc",
  "tokio",
  "zellij",
  "zellij-utils",
@@ -876,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "erhu-metrics"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -889,14 +890,14 @@ dependencies = [
 
 [[package]]
 name = "erhu-protocol"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "erhu-quic"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "base64",
@@ -919,18 +920,18 @@ dependencies = [
 
 [[package]]
 name = "erhu-spc"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
+ "crossterm",
  "erhu-protocol",
- "getrandom 0.4.3",
  "unicode-segmentation",
  "unicode-width 0.2.3",
- "zellij-tile",
+ "zellij-utils",
 ]
 
 [[package]]
 name = "erhu-tty"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "nix 0.32.0",
  "tokio",
@@ -4140,6 +4141,7 @@ dependencies = [
  "crossbeam",
  "daemonix",
  "erhu-protocol",
+ "erhu-spc",
  "flate2",
  "highway",
  "interprocess",
@@ -4172,21 +4174,6 @@ dependencies = [
  "wasmi",
  "wasmi_wasi",
  "windows-sys 0.59.0",
- "zellij-utils",
-]
-
-[[package]]
-name = "zellij-tile"
-version = "0.46.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7db6cb4274725a7f4d779164998c679e642c470aad411ff64608ba006255c363"
-dependencies = [
- "prost",
- "serde",
- "serde_json",
- "strum",
- "strum_macros",
- "unicode-width 0.2.3",
  "zellij-utils",
 ]
 

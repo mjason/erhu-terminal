@@ -19,6 +19,8 @@ pub const SPC_IME: u32 = 2;
 pub const SESSION_RESUME: u32 = 4;
 pub const NATIVE_SPC: u32 = 8;
 pub const NATIVE_METRICS: u32 = 16;
+/// With NATIVE_STATUS, all reported rows belong to the terminal.
+pub const EXTERNAL_STATUS: u32 = 0x20;
 pub type ResumeId = [u8; 16];
 
 pub fn decode_capabilities(bytes: &[u8]) -> io::Result<(u32, &[u8])> {
