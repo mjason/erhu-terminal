@@ -38,17 +38,14 @@ pub struct ShellRequest {
 }
 
 pub async fn request(mut command: ShellRequest) -> Result<()> {
-    let origin = if matches!(command.action, Action::Preview) {
-        match (command.socket.parent(), command.pane) {
-            (Some(runtime), Some(pane)) => {
-                erhu_protocol::preview_origin::path(runtime, &command.session, pane)
-                    .and_then(|path| erhu_protocol::preview_origin::claim(&path))
-                    .unwrap_or_else(|_| Some(erhu_protocol::preview_origin::Origin::Ambiguous))
-            }
-            _ => None,
+    // Consume the pane submission even with --to so a later command cannot reuse it.
+    let origin = match (command.socket.parent(), command.pane) {
+        (Some(runtime), Some(pane)) => {
+            erhu_protocol::preview_origin::path(runtime, &command.session, pane)
+                .and_then(|path| erhu_protocol::preview_origin::claim(&path))
+                .unwrap_or_else(|_| Some(erhu_protocol::preview_origin::Origin::Ambiguous))
         }
-    } else {
-        None
+        _ => None,
     };
     if matches!(command.action, Action::Preview) && command.path.is_dir() {
         command.path.push("index.html");

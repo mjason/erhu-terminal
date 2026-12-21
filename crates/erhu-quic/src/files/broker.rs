@@ -310,9 +310,7 @@ impl Hub {
     }
 
     async fn target(&self, request: &Request) -> Result<Connection> {
-        let origin = request.origin.as_ref().filter(|_| {
-            request.target.is_none() && matches!(request.offer.action, wire::Action::Preview)
-        });
+        let origin = request.origin.as_ref().filter(|_| request.target.is_none());
         let mut lookups = JoinSet::new();
         {
             let clients = self.clients.lock().unwrap();
@@ -359,7 +357,7 @@ impl Hub {
             }
             0 if matches!(origin, Some(Origin::Bridge(_))) => {
                 bail!(
-                    "preview sender is no longer available in {}; use --to to choose a client",
+                    "command sender is no longer available in {}; use --to to choose a client",
                     request.session
                 )
             }

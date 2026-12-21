@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check preview routing from two QUIC clients in one shared Linux pane."""
+"""Check transfers and previews from two QUIC clients in one shared pane."""
 
 import os
 import select
@@ -46,7 +46,7 @@ def check(binary, root):
 
     (root / "token").write_text(os.urandom(32).hex())
     (root / "index.html").write_text("<p>Preview routing</p>")
-    opener = root / "xdg-open"
+    opener = root / ("open" if sys.platform == "darwin" else "xdg-open")
     opener.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$PREVIEW_LOG"\n')
     opener.chmod(0o700)
     run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -62,11 +62,30 @@ def check(binary, root):
         assert listening.startswith("erhu service listening on 127.0.0.1:"), listening
         port = listening.rsplit(":", 1)[1]
         for client in ("desktop", "phone"):
+            (root / client).mkdir()
+            source = root / f"{client}.txt"
+            source.write_text(client)
             tmux("new-session", "-d", "-x", "130", "-y", "36", "-s", client, "env",
                  f"PREVIEW_LOG={root / (client + '.url')}", binary,
                  "connect", "127.0.0.1", "main", "--port", port, "--ca", str(root / "ca.pem"),
-                 "--token-file", str(root / "token"), "--name", client, "--open-preview")
+                 "--token-file", str(root / "token"), "--name", client, "--open-preview",
+                 "--receive-dir", str(root / client), "--upload", str(source))
             wait_for(lambda: "SPC" in capture(client), lambda: capture(client))
+
+        for sender, other in (("desktop", "phone"), ("phone", "desktop")):
+            shell(sender, f"erhu-put ./from-{sender}")
+            uploaded = root / f"from-{sender}"
+            wait_for(uploaded.is_file, lambda: capture(sender))
+            assert uploaded.read_text() == sender
+            shell(sender, f"erhu-get ./from-{sender}")
+            received = root / sender / uploaded.name
+            wait_for(received.is_file, lambda: capture(sender))
+            assert received.read_text() == sender
+            assert not (root / other / uploaded.name).exists()
+
+        shell("phone", "erhu-get --to desktop ./phone.txt")
+        wait_for((root / "desktop" / "phone.txt").is_file, lambda: capture("phone"))
+        assert not (root / "phone" / "phone.txt").exists()
 
         def count(client):
             path = root / (client + ".url")
@@ -93,7 +112,7 @@ def check(binary, root):
         wait_for(lambda: "use --to to choose a client: desktop, phone" in capture("desktop"),
                  lambda: capture("desktop"))
         assert (count("desktop"), count("phone")) == (2, 1)
-        print("Preview followed each sender, respected --to, and asked when submissions overlapped.")
+        print("Transfers and previews followed each sender, respected --to, and asked when submissions overlapped.")
     finally:
         tmux("kill-server", check=False)
         service.terminate()
@@ -104,6 +123,11 @@ def check(binary, root):
             try:
                 with socket.socket(socket.AF_UNIX) as peer:
                     peer.connect(str(path))
+                    if sys.platform == "darwin":
+                        pid = peer.getsockopt(0, 2)  # SOL_LOCAL, LOCAL_PEERPID
+                        if pid > 1:
+                            os.kill(pid, signal.SIGTERM)
+                        continue
                     pid, _, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                 with os.fdopen(os.pidfd_open(pid), "rb") as process:
                     os.kill(pid, signal.SIGTERM)
