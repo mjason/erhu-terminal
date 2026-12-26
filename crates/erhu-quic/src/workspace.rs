@@ -159,19 +159,21 @@ pub async fn handle(
         let limit = std::env::var_os("ERHU_WORKSPACE_ROOT").map(PathBuf::from);
         if q.op == "ports" {
             let root = hub
-                .workspaces(q.client.as_deref())
+                .workspace_sets(q.client.as_deref())
                 .ok()
-                .and_then(|panes| resolve_project_for_request(&panes, limit.as_deref(), &q).ok())
+                .and_then(|(primary, linked)| {
+                    resolve_project_for_request(&primary, &linked, limit.as_deref(), &q).ok()
+                })
                 .map(|p| p.root);
             let list = ports::list_ports(root.as_deref());
             return Ok(serde_json::to_vec(&list)?);
         }
         if q.op == "resolvePath" {
-            let panes = hub.workspaces(q.client.as_deref()).unwrap_or_default();
-            return resolve_clicked_path(&hub, &panes, limit.as_deref(), &q);
+            let (primary, _) = hub.workspace_sets(q.client.as_deref()).unwrap_or_default();
+            return resolve_clicked_path(&hub, &primary, limit.as_deref(), &q);
         }
-        let panes = hub.workspaces(q.client.as_deref())?;
-        dispatch(&panes, limit.as_deref(), q, data)
+        let (primary, linked) = hub.workspace_sets(q.client.as_deref())?;
+        dispatch_with_linked(&primary, &linked, limit.as_deref(), q, data)
     })
     .await??;
     ensure!(out.len() <= LIMIT, "响应超过 16 MiB");
@@ -201,8 +203,8 @@ async fn handle_streaming(
     let destination = q.destination.clone();
     let overwrite = q.overwrite;
     let project = tokio::task::spawn_blocking(move || {
-        let panes = hub.workspaces(q.client.as_deref())?;
-        resolve_project_for_request(&panes, limit.as_deref(), &q)
+        let (primary, linked) = hub.workspace_sets(q.client.as_deref())?;
+        resolve_project_for_request(&primary, &linked, limit.as_deref(), &q)
     })
     .await??;
 
@@ -253,7 +255,8 @@ async fn handle_streaming(
 }
 
 fn resolve_project_for_request(
-    panes: &[Arc<Pane>],
+    primary: &[Arc<Pane>],
+    linked: &[Arc<Pane>],
     limit: Option<&Path>,
     q: &Request,
 ) -> Result<Project> {
@@ -266,7 +269,7 @@ fn resolve_project_for_request(
             Ok(dir.canonicalize()?)
         })
         .transpose()?;
-    resolve(panes, limit.as_deref(), q)
+    resolve_with_linked(primary, linked, limit.as_deref(), q)
 }
 
 fn parse_clicked_target(raw: &str) -> (&str, Option<u32>, Option<u32>) {
@@ -401,7 +404,7 @@ fn resolve_clicked_path(
         .and_then(|p| p.project(limit.as_deref(), false).ok())
         .map(|p| p.root);
     let in_active = active_root.as_deref() == Some(project.root.as_path());
-    hub.remember_workspace(project.root.clone());
+    hub.remember_workspace(q.client.as_deref(), project.root.clone());
 
     Ok(serde_json::to_vec(&json!({
         "root": project.root,
@@ -471,8 +474,19 @@ fn read(p: &Path) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+#[cfg(test)]
 fn dispatch(
     panes: &[Arc<Pane>],
+    limit: Option<&Path>,
+    q: Request,
+    data: Vec<u8>,
+) -> Result<Vec<u8>> {
+    dispatch_with_linked(panes, &[], limit, q, data)
+}
+
+fn dispatch_with_linked(
+    primary: &[Arc<Pane>],
+    linked: &[Arc<Pane>],
     limit: Option<&Path>,
     q: Request,
     data: Vec<u8>,
@@ -486,7 +500,7 @@ fn dispatch(
             Ok(dir.canonicalize()?)
         })
         .transpose()?;
-    let project = resolve(panes, limit.as_deref(), &q)?;
+    let project = resolve_with_linked(primary, linked, limit.as_deref(), &q)?;
     if q.op == "open" {
         let branch = if project.git {
             output(git(&project.root).args(["branch", "--show-current"])).unwrap_or_default()
@@ -513,10 +527,20 @@ fn dispatch(
     run(&project.root, q, data)
 }
 
+#[cfg(test)]
 fn resolve(panes: &[Arc<Pane>], limit: Option<&Path>, q: &Request) -> Result<Project> {
+    resolve_with_linked(panes, &[], limit, q)
+}
+
+fn resolve_with_linked(
+    primary: &[Arc<Pane>],
+    linked: &[Arc<Pane>],
+    limit: Option<&Path>,
+    q: &Request,
+) -> Result<Project> {
     let requested = Path::new(&q.cwd);
     let opening = q.op == "open";
-    if panes.is_empty() {
+    if primary.is_empty() && (q.cwd.is_empty() || linked.is_empty()) {
         // Custom layouts without native status can still use an explicit root.
         if let Some(root) = limit
             && ((opening && q.cwd.is_empty()) || requested == root)
@@ -525,7 +549,7 @@ fn resolve(panes: &[Arc<Pane>], limit: Option<&Path>, q: &Request) -> Result<Pro
         }
         bail!("尚未获取当前终端目录，请等待标签栏显示路径后重试");
     }
-    for pane in panes {
+    for pane in primary {
         if opening {
             if pane.cwd == requested || (q.client.is_some() && q.cwd.is_empty()) {
                 return pane.project(limit, true);
@@ -536,6 +560,20 @@ fn resolve(panes: &[Arc<Pane>], limit: Option<&Path>, q: &Request) -> Result<Pro
             let project = pane.project(limit, false)?;
             if project.root == requested {
                 return Ok(project);
+            }
+        }
+    }
+    // Linked workspaces (from explicit `resolvePath`) only match an explicit non-empty `cwd`.
+    if !q.cwd.is_empty() && requested.is_absolute() {
+        for pane in linked {
+            if opening && pane.cwd == requested {
+                return pane.project(limit, true);
+            }
+            if !opening && pane.cwd.starts_with(requested) {
+                let project = pane.project(limit, false)?;
+                if project.root == requested {
+                    return Ok(project);
+                }
             }
         }
     }
@@ -1180,15 +1218,25 @@ mod tests {
         assert_eq!(resolved["endLine"], 25);
         assert_eq!(resolved["inActiveWorkspace"], false);
 
-        // Once resolved, reading from the linked workspace root succeeds.
-        let linked = hub.workspaces(None)?;
+        // Once resolved, reading from the linked workspace root succeeds,
+        // while an empty-cwd open still refuses to leak a linked workspace.
+        let (primary, linked) = hub.workspace_sets(None)?;
         let read_req = Request {
             op: "read".into(),
             cwd: other_repo.to_string_lossy().into_owned(),
             path: "src/app.swift".into(),
             ..Default::default()
         };
-        assert_eq!(dispatch(&linked, None, read_req, vec![])?, b"let x = 1\n");
+        assert_eq!(
+            dispatch_with_linked(&primary, &linked, None, read_req, vec![])?,
+            b"let x = 1\n"
+        );
+        let empty_open = Request {
+            op: "open".into(),
+            client: Some("client-1".into()),
+            ..Default::default()
+        };
+        assert!(resolve_with_linked(&[], &linked, None, &empty_open).is_err());
 
         // ERHU_WORKSPACE_ROOT boundary is strictly enforced.
         let blocked = resolve_clicked_path(&hub, &panes, Some(&active_dir), &query);

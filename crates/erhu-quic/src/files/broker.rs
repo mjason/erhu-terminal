@@ -63,7 +63,7 @@ struct Clients {
     peers: BTreeMap<String, Peer>,
     // A dormant window only needs its opaque ID and last known session.
     dormant: VecDeque<(ResumeId, String)>,
-    // Explicitly opened project roots (e.g. clicked links outside the active pane's repo).
+    // Fallback linked workspaces for clients that omit `client` ID.
     linked_workspaces: VecDeque<Arc<Pane>>,
 }
 
@@ -75,6 +75,7 @@ struct Peer {
     connection: Connection,
     ended: watch::Receiver<()>,
     workspace: Option<Arc<Pane>>,
+    linked_workspaces: VecDeque<Arc<Pane>>,
 }
 
 pub struct Registration {
@@ -213,38 +214,56 @@ impl Hub {
         Ok(loaded)
     }
 
-    pub(crate) fn remember_workspace(&self, dir: PathBuf) {
+    pub(crate) fn remember_workspace(&self, client: Option<&str>, dir: PathBuf) {
         let mut clients = self.clients.lock().unwrap();
+        let pane = Arc::new(Pane::new(dir.clone()));
+        if let Some(id) = client
+            && let Some(peer) = clients.peers.get_mut(id)
+        {
+            peer.linked_workspaces
+                .retain(|existing| existing.cwd_path() != dir.as_path());
+            peer.linked_workspaces.push_front(pane);
+            peer.linked_workspaces.truncate(16);
+            return;
+        }
         clients
             .linked_workspaces
-            .retain(|pane| pane.cwd_path() != dir.as_path());
-        clients
-            .linked_workspaces
-            .push_front(Arc::new(Pane::new(dir)));
+            .retain(|existing| existing.cwd_path() != dir.as_path());
+        clients.linked_workspaces.push_front(pane);
         clients.linked_workspaces.truncate(16);
     }
 
-    pub(crate) fn workspaces(&self, client: Option<&str>) -> Result<Vec<Arc<Pane>>> {
+    /// Returns `(primary_panes, linked_panes)`.
+    /// `primary_panes` are active focused terminal directories; `linked_panes` are
+    /// explicitly resolved paths (only matched by non-empty explicit `cwd` requests).
+    pub(crate) fn workspace_sets(
+        &self,
+        client: Option<&str>,
+    ) -> Result<(Vec<Arc<Pane>>, Vec<Arc<Pane>>)> {
         let clients = self.clients.lock().unwrap();
         let live = |peer: &&Peer| peer.connection.close_reason().is_none();
-        let mut out = if let Some(id) = client {
+        if let Some(id) = client {
             let peer = clients
                 .peers
                 .get(id)
                 .filter(live)
                 .context("终端已断开，请重新连接")?;
-            peer.workspace.iter().cloned().collect::<Vec<_>>()
-        } else {
-            // ErhuX 0.1.19 identifies the foreground pane by its directory alone.
-            clients
-                .peers
-                .values()
-                .filter(live)
-                .filter_map(|p| p.workspace.clone())
-                .collect::<Vec<_>>()
-        };
-        out.extend(clients.linked_workspaces.iter().cloned());
-        Ok(out)
+            let primary = peer.workspace.iter().cloned().collect();
+            let linked = peer.linked_workspaces.iter().cloned().collect();
+            return Ok((primary, linked));
+        }
+        // ErhuX 0.1.19 identifies the foreground pane by its directory alone.
+        let primary = clients
+            .peers
+            .values()
+            .filter(live)
+            .filter_map(|p| p.workspace.clone())
+            .collect();
+        let mut linked: Vec<Arc<Pane>> = clients.linked_workspaces.iter().cloned().collect();
+        for peer in clients.peers.values().filter(live) {
+            linked.extend(peer.linked_workspaces.iter().cloned());
+        }
+        Ok((primary, linked))
     }
 
     // The same gate covers ordinary attaches, guarded resumes and takeovers.
@@ -295,6 +314,7 @@ impl Hub {
                 connection,
                 ended,
                 workspace: None,
+                linked_workspaces: VecDeque::new(),
             },
         );
         Ok(Registration {
