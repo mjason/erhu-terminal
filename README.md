@@ -110,7 +110,7 @@ erhu connect server.example.com work --ca ca.pem --token-file .erhu-local/token
 
 同一标签页中的多个可写客户端会共同约束其尺寸。使用 `erhu connect … --takeover` 可以分离同一会话中的其他 Erhu 远端客户端，再以当前终端尺寸重绘。桌面客户端接入见 [接管协议](docs/remote-protocol.md#接管并重绘)。
 
-默认监听地址是 `127.0.0.1:28473`。客户端断线时退出本次 attach，重跑 `erhu connect` 可以重新接入。用 systemd 重启服务时，服务创建的会话及其窗格进程会一起退出，服务启动后会创建新的 `main`。
+默认监听地址是 `127.0.0.1:28473`。客户端断线时退出本次 attach，重跑 `erhu connect` 可以重新接入。新版 `deploy/erhu.service` 使用 `KillMode=process`，重启服务只重启 QUIC 网关并持久化会话恢复标识，已运行的 Zellij 会话、标签页及窗格进程都会保留。
 
 ## 文件传输与网页预览
 
@@ -207,4 +207,4 @@ iPhone 和 iPad 恢复已中断的连接时，服务端只在同一会话没有�
 
 可选设置 `ERHU_PREVIEW_PORTS=3000,5173` 放行指定的本机 HTTP 开发端口。需要 curl，仅用于可信页面，勿放行内部管理端口。每个资源经独立的已认证 QUIC 连接请求，使用 GET，不跟随跳转。
 
-工作区请求使用首帧 32，正文为 32 字节令牌和 UTF-8 JSON。op 为 open、list、read、save、create、copy、move、delete、changes、diff、lastFile、snapshot 或 dev。cwd 为绝对目录，path 为仓库相对路径或开发页面路径，base 为 HEAD、last 或树对象 ID。create、copy、move 和 delete 需要 dir 指定文件或目录，copy 和 move 的 destination 是包含新名称的项目相对路径，已有目标不会被覆盖。save 后跟 DATA 帧和 DONE，original 指定原文占据的前缀字节数。响应为 DATA 帧后接 DONE，失败为 ERROR (22)。响应上限 16 MiB。
+工作区请求使用首帧 32，正文为 32 字节令牌和 UTF-8 JSON。op 为 open、list、read、save、create、copy、move、delete、download、upload、preview、ports、tunnel、tunnel_pool、watch、changes、diff、lastFile、snapshot 或 dev。详见 [远程协议 erhu/2](docs/remote-protocol.md#工作区审阅)。窗格内同时提供 `erhu-web`（`screenshot`、`console`、`dom`、`eval`、`open`、`annotations`）供远端程序向客户端活跃网页预览发起感知查询。

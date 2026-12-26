@@ -167,10 +167,27 @@ impl Screen {
                     AttentionStatus::Failed => TabActivityState::Error,
                     _ => return None,
                 };
+                let message = record
+                    .msg
+                    .or(record.title)
+                    .map(|text| {
+                        text.chars()
+                            .map(|c| if c.is_control() { ' ' } else { c })
+                            .collect::<String>()
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(160)
+                            .collect::<String>()
+                    })
+                    .filter(|text| !text.is_empty());
                 let activity = TabActivity {
                     state,
                     app: record.app.map(|app| app.chars().take(32).collect()),
                     progress: record.progress,
+                    kind: record.kind.map(|kind| kind.as_str().to_owned()),
+                    message,
                 };
                 Some((tab.id, activity))
             })

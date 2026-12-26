@@ -101,3 +101,90 @@ pub(super) fn shell_file(args: impl Iterator<Item = std::ffi::OsString>) -> Resu
         }
     })
 }
+
+pub(super) fn shell_web(args: impl Iterator<Item = std::ffi::OsString>) -> Result<i32> {
+    use anyhow::Context;
+    use erhu_quic::files::{WebOutput, WebRequest, socket_path, web_request};
+    use std::io::Write;
+
+    let mut args = Command::new("erhu-web")
+        .about("Inspect or drive the active ErhuX web preview from the remote terminal")
+        .arg(Arg::new("cmd").required(true).value_parser([
+            "screenshot",
+            "console",
+            "dom",
+            "eval",
+            "open",
+            "annotations",
+        ]))
+        .arg(Arg::new("arg").help("Optional selector, JS script, or URL/port"))
+        .arg(
+            Arg::new("out")
+                .long("out")
+                .value_parser(value_parser!(PathBuf))
+                .help("Output file path for screenshot"),
+        )
+        .arg(Arg::new("to").long("to").help("Target client ID"))
+        .arg(optional_path("socket", "").hide(true))
+        .arg(Arg::new("session").long("session").hide(true))
+        .arg(
+            Arg::new("pane")
+                .long("pane")
+                .value_parser(value_parser!(u32))
+                .hide(true),
+        )
+        .get_matches_from(std::iter::once("erhu-web".into()).chain(args));
+
+    let cmd: String = required(&mut args, "cmd");
+    let arg: Option<String> = args.remove_one("arg");
+    let out_path: Option<PathBuf> = args.remove_one("out");
+    let target: Option<String> = args.remove_one("to");
+    let session = args
+        .remove_one("session")
+        .or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok())
+        .context("run this command from an Erhu pane")?;
+    let pane = args
+        .remove_one::<u32>("pane")
+        .or_else(|| std::env::var("ZELLIJ_PANE_ID").ok()?.parse().ok());
+    let socket = match args
+        .remove_one("socket")
+        .or_else(|| std::env::var_os("ERHU_FILE_SOCKET").map(PathBuf::from))
+    {
+        Some(path) => path,
+        None => socket_path()?,
+    };
+
+    let output = crate::runtime()?.block_on(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        let req = web_request(WebRequest {
+            command: cmd,
+            arg,
+            out_path,
+            session,
+            pane,
+            target,
+            socket,
+        });
+        tokio::select! {
+            result = req => result.map(Some),
+            _ = interrupt.recv() => Ok(None),
+            _ = terminate.recv() => Ok(None),
+        }
+    })?;
+    let Some(output) = output else {
+        return Ok(130);
+    };
+    match output {
+        WebOutput::Screenshot(path) => println!("{}", path.display()),
+        WebOutput::Bytes(bytes) => {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(&bytes)?;
+            if !bytes.ends_with(b"\n") {
+                stdout.write_all(b"\n")?;
+            }
+        }
+    }
+    Ok(0)
+}

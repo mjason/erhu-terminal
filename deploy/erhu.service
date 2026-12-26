@@ -7,7 +7,10 @@ Environment=ERHU_LISTEN=127.0.0.1:28473
 EnvironmentFile=-%E/erhu/service.env
 ExecStart=/usr/bin/env erhu service --listen ${ERHU_LISTEN} --cert %E/erhu/credentials/server-chain.pem --key %E/erhu/credentials/server-key.pem --token-file %E/erhu/credentials/token
 UMask=0077
-KillMode=control-group
+# Only stop the QUIC service process on restart so detached Zellij sessions,
+# tabs, and running agent processes survive upgrades and service restarts.
+KillMode=process
+TimeoutStopSec=15s
 Restart=on-failure
 RestartSec=3s
 

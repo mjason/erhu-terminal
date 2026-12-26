@@ -45,8 +45,12 @@ pub async fn serve(config: Service, executable: PathBuf, running: RunningSession
     let mut connections = JoinSet::new();
     let mut transfers = JoinSet::new();
     let socket = Socket::bind()?;
-    let clipboard = Arc::new(ClipboardUploads::new(&crate::files::runtime::directory()?)?);
+    let runtime_dir = crate::files::runtime::directory()?;
+    let clipboard = Arc::new(ClipboardUploads::new(&runtime_dir)?);
     let hub = Hub::default();
+    if let Err(error) = hub.load_resume_state(&runtime_dir) {
+        eprintln!("erhu resume state restore: {error:#}");
+    }
     let input_methods = Arc::new(Registry::default());
     sessions::ensure_main(&executable, running).await?;
     let monitor = sessions::monitor_main(&executable, running);
@@ -92,6 +96,9 @@ pub async fn serve(config: Service, executable: PathBuf, running: RunningSession
                 });
             }
         }
+    }
+    if let Err(error) = hub.save_resume_state(&runtime_dir) {
+        eprintln!("erhu resume state save: {error:#}");
     }
     endpoint.close(0_u8.into(), b"service stopping");
     connections.shutdown().await;
@@ -142,13 +149,15 @@ async fn handle(
         if let Some((auth, body)) = bytes.split_first_chunk::<TOKEN_LEN>()
             && bool::from(token.ct_eq(auth))
         {
-            if let Err(error) = crate::workspace::handle(&hub, body, &mut send, &mut recv).await {
+            if let Err(error) =
+                crate::workspace::handle(&hub, &connection, body, &mut send, &mut recv).await
+            {
                 wire::error(&mut send, &error).await;
             }
         } else {
             stream::send(&mut send, Kind::Error, b"workspace rejected").await?;
         }
-        finish(&mut send).await?;
+        let _ = finish(&mut send).await;
         let _ = timeout(Duration::from_secs(5), connection.closed()).await;
         return Ok(());
     }

@@ -19,7 +19,7 @@ pub fn server(cert: &Path, key: &Path) -> Result<quinn::ServerConfig> {
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     let mut transport = quinn::TransportConfig::default();
     transport
-        .max_concurrent_bidi_streams(1_u8.into())
+        .max_concurrent_bidi_streams(32_u8.into())
         .max_concurrent_uni_streams(0_u8.into())
         .max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
     config.transport_config(Arc::new(transport));

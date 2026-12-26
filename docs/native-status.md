@@ -47,7 +47,7 @@ SwiftUI 在终端网格外绘制原生栏。附加、恢复、Resize 和 Takeove
 - 可选的 `metrics` 使用内嵌状态栏的主机资源摘要，包含可用的 CPU、内存和 GPU 指标。采样缺失或过期时值为 `null`。
 - 标签可选的 `processName` 是当前客户端焦点终端窗格的前台程序文件名，最多 64 个 Unicode 标量。焦点不在终端时，使用该标签中第一个可选的平铺终端。服务端尚未读到程序名时省略字段。客户端可用它选择图标，并在默认标签名时显示进程名。
 - 标签可选的 `cwd` 是与 `processName` 同一窗格的工作目录。目录未知或 JSON 转义后的内容超过 4096 字节时省略。
-- 标签可选的 `activity` 包含程序通过 OSC 7501 上报的 `state`（`working`、`blocked`、`done`、`error`）、最多 32 个 Unicode 标量的 `app` 和 0–100 的 `progress`。同一标签有多个程序上报时，使用注意力状态优先级最高的一项。标签没有程序状态时省略该字段。
+- 标签可选的 `activity` 包含程序通过 OSC 7501 上报的 `state`（`working`、`blocked`、`done`、`error`）、最多 32 个 Unicode 标量的 `app`、0–100 的 `progress`，以及可选的 `kind`（`permission`、`question`、`auth`）和最多 160 个 Unicode 标量的单行 `message`。同一标签有多个程序上报时，使用注意力状态优先级最高的一项。标签没有程序状态时省略该字段。
 - `SelectTab` 只作用于该控制流绑定的客户端。服务端检查会话代次及标签 ID，再让 Zellij 执行切换。操作结果用 `{"requestId":42,"status":"ok"}` 或 `{"requestId":42,"status":"stale_session"}`、`{"requestId":42,"status":"tab_not_found"}`、`{"requestId":42,"status":"failed"}` 回复。客户端可立即显示等待反馈，最终选中状态以服务端快照为准。
 
 ## Swift 接入顺序

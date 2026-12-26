@@ -329,11 +329,25 @@ async fn send_parts(
                     }
                 }
                 if let Some(activity) = &t.activity {
-                    tab["activity"] = json!({
+                    let mut entry = json!({
                         "state": activity.state,
                         "app": activity.app.as_ref().map(|app| app.chars().take(32).collect::<String>()),
                         "progress": activity.progress,
                     });
+                    if let Some(kind) = &activity.kind {
+                        entry["kind"] = json!(kind.chars().take(32).collect::<String>());
+                    }
+                    if let Some(message) = &activity.message {
+                        let cleaned: String = message
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(160)
+                            .collect();
+                        if !cleaned.is_empty() {
+                            entry["message"] = json!(cleaned);
+                        }
+                    }
+                    tab["activity"] = entry;
                 }
                 tab
             })

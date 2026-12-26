@@ -66,7 +66,20 @@ impl Drop for Socket {
     }
 }
 
+pub fn normalize_executable(executable: &Path) -> PathBuf {
+    if let Some(raw) = executable.to_str()
+        && let Some(live) = raw.strip_suffix(" (deleted)")
+    {
+        let candidate = Path::new(live);
+        if candidate.is_file() {
+            return candidate.to_path_buf();
+        }
+    }
+    executable.to_path_buf()
+}
+
 pub fn install_commands(executable: &Path) -> Result<PathBuf> {
+    let executable = normalize_executable(executable);
     let mut hash = DefaultHasher::new();
     executable.hash(&mut hash);
     let bin = directory()?.join(format!("bin-{:x}", hash.finish()));
@@ -80,14 +93,15 @@ pub fn install_commands(executable: &Path) -> Result<PathBuf> {
         .to_str()
         .context("Erhu executable path is not UTF-8")?;
     let quoted = format!("'{}'", executable.replace('\'', "'\\''"));
-    for (name, action) in [
-        ("erhu-get", "get"),
-        ("erhu-put", "put"),
-        ("erhu-wv", "preview"),
+    for (name, args) in [
+        ("erhu-get", "__file get"),
+        ("erhu-put", "__file put"),
+        ("erhu-wv", "__file preview"),
+        ("erhu-web", "__web"),
     ] {
         use std::io::Write;
         let mut script = tempfile::NamedTempFile::new_in(&bin)?;
-        writeln!(script, "#!/bin/sh\nexec {quoted} __file {action} \"$@\"")?;
+        writeln!(script, "#!/bin/sh\nexec {quoted} {args} \"$@\"")?;
         script
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o700))?;

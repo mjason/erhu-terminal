@@ -5,7 +5,7 @@ use local_sessions::{open_sessions, run_zellij};
 mod cli;
 mod file_command;
 use cli::{cli, required};
-use file_command::shell_file;
+use file_command::{shell_file, shell_web};
 use std::ffi::OsStr;
 use std::process::ExitCode;
 
@@ -31,6 +31,7 @@ fn main() -> ExitCode {
             erhu_metrics::show(args.get_flag("once")).map(|()| 0)
         }
         Some("__file") => shell_file(args),
+        Some("__web") => shell_web(args),
         Some("__input-method") => input_method_signal(args),
         Some("sessions") => {
             let _ = cli().get_matches();

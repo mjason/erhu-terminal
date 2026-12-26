@@ -1,12 +1,16 @@
-use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use erhu_protocol::preview_origin::Origin;
-use erhu_protocol::{Attach, ResumeId, SESSION_RESUME, TAKEN_OVER};
+use erhu_protocol::{Attach, ResumeId, SESSION_RESUME, TAKEN_OVER, validate_name};
 use quinn::Connection;
+use serde::{Deserialize, Serialize};
 use tokio::io::{self, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -16,6 +20,36 @@ use tokio::time::timeout;
 use super::wire::{self, Request};
 use crate::input_method::{Registry, SIGNAL};
 use crate::workspace::Pane;
+
+const RESUME_STATE_FILE: &str = "resume-state.json";
+const RESUME_STATE_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Deserialize, Serialize)]
+struct ResumeStateFile {
+    saved_at: u64,
+    entries: Vec<(String, String)>,
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn decode_resume_id(hex: &str) -> Option<ResumeId> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        id[idx] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(id)
+}
 
 #[derive(Clone, Default)]
 pub struct Hub {
@@ -29,6 +63,8 @@ struct Clients {
     peers: BTreeMap<String, Peer>,
     // A dormant window only needs its opaque ID and last known session.
     dormant: VecDeque<(ResumeId, String)>,
+    // Explicitly opened project roots (e.g. clicked links outside the active pane's repo).
+    linked_workspaces: VecDeque<Arc<Pane>>,
 }
 
 #[derive(Clone)]
@@ -83,24 +119,132 @@ impl Registration {
 }
 
 impl Hub {
+    /// Persist active and dormant resume tokens across graceful `erhu service` restarts
+    /// so connected clients can seamlessly resume into preserved Zellij sessions.
+    pub fn save_resume_state(&self, dir: &Path) -> Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let entries = {
+            let clients = self.clients.lock().unwrap();
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for peer in clients.peers.values() {
+                if let Some(id) = peer.resume_id
+                    && !peer.session.is_empty()
+                    && seen.insert(id)
+                {
+                    out.push((encode_hex(&id), peer.session.clone()));
+                }
+            }
+            for (id, session) in &clients.dormant {
+                if !session.is_empty() && seen.insert(*id) {
+                    out.push((encode_hex(id), session.clone()));
+                }
+                if out.len() >= 256 {
+                    break;
+                }
+            }
+            out.truncate(256);
+            out
+        };
+        let path = dir.join(RESUME_STATE_FILE);
+        if entries.is_empty() {
+            let _ = fs::remove_file(&path);
+            return Ok(());
+        }
+        let body = serde_json::to_vec(&ResumeStateFile {
+            saved_at: now,
+            entries,
+        })?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        tmp.write_all(&body)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path)?;
+        Ok(())
+    }
+
+    /// Restore resume tokens written by the previous `erhu service` instance.
+    pub fn load_resume_state(&self, dir: &Path) -> Result<usize> {
+        use std::os::unix::fs::MetadataExt;
+        let path = dir.join(RESUME_STATE_FILE);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        if !meta.is_file() || meta.uid() != nix::unistd::geteuid().as_raw() {
+            let _ = fs::remove_file(&path);
+            return Ok(0);
+        }
+        let bytes = fs::read(&path)?;
+        let _ = fs::remove_file(&path);
+        let state: ResumeStateFile = match serde_json::from_slice(&bytes) {
+            Ok(state) => state,
+            Err(_) => return Ok(0),
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now.saturating_sub(state.saved_at) > RESUME_STATE_MAX_AGE_SECS {
+            return Ok(0);
+        }
+        let mut clients = self.clients.lock().unwrap();
+        let mut loaded = 0usize;
+        for (hex, session) in state.entries {
+            if clients.dormant.len() >= 256 {
+                break;
+            }
+            let Some(id) = decode_resume_id(&hex) else {
+                continue;
+            };
+            if validate_name(&session).is_err() {
+                continue;
+            }
+            if !clients.dormant.iter().any(|(existing, _)| *existing == id) {
+                clients.dormant.push_back((id, session));
+                loaded += 1;
+            }
+        }
+        Ok(loaded)
+    }
+
+    pub(crate) fn remember_workspace(&self, dir: PathBuf) {
+        let mut clients = self.clients.lock().unwrap();
+        clients
+            .linked_workspaces
+            .retain(|pane| pane.cwd_path() != dir.as_path());
+        clients
+            .linked_workspaces
+            .push_front(Arc::new(Pane::new(dir)));
+        clients.linked_workspaces.truncate(16);
+    }
+
     pub(crate) fn workspaces(&self, client: Option<&str>) -> Result<Vec<Arc<Pane>>> {
         let clients = self.clients.lock().unwrap();
         let live = |peer: &&Peer| peer.connection.close_reason().is_none();
-        if let Some(id) = client {
+        let mut out = if let Some(id) = client {
             let peer = clients
                 .peers
                 .get(id)
                 .filter(live)
                 .context("终端已断开，请重新连接")?;
-            return Ok(peer.workspace.iter().cloned().collect());
-        }
-        // ErhuX 0.1.19 identifies the foreground pane by its directory alone.
-        Ok(clients
-            .peers
-            .values()
-            .filter(live)
-            .filter_map(|p| p.workspace.clone())
-            .collect())
+            peer.workspace.iter().cloned().collect::<Vec<_>>()
+        } else {
+            // ErhuX 0.1.19 identifies the foreground pane by its directory alone.
+            clients
+                .peers
+                .values()
+                .filter(live)
+                .filter_map(|p| p.workspace.clone())
+                .collect::<Vec<_>>()
+        };
+        out.extend(clients.linked_workspaces.iter().cloned());
+        Ok(out)
     }
 
     // The same gate covers ordinary attaches, guarded resumes and takeovers.
@@ -411,6 +555,36 @@ impl Hub {
         }
         send.finish()?;
         let _ = recv.stop(0_u8.into());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_and_restores_resume_state_across_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let hub = Hub::default();
+        let id_a = [0x11u8; 16];
+        let id_b = [0x22u8; 16];
+        {
+            let mut clients = hub.clients.lock().unwrap();
+            clients.dormant.push_back((id_a, "main".into()));
+            clients.dormant.push_back((id_b, "work".into()));
+        }
+        hub.save_resume_state(dir.path())?;
+        assert!(dir.path().join(RESUME_STATE_FILE).exists());
+
+        let restored = Hub::default();
+        let count = restored.load_resume_state(dir.path())?;
+        assert_eq!(count, 2);
+        assert!(!dir.path().join(RESUME_STATE_FILE).exists());
+        let clients = restored.clients.lock().unwrap();
+        assert_eq!(clients.dormant.len(), 2);
+        assert!(clients.dormant.contains(&(id_a, "main".into())));
+        assert!(clients.dormant.contains(&(id_b, "work".into())));
         Ok(())
     }
 }

@@ -1,8 +1,8 @@
 pub(crate) mod broker;
 pub(crate) mod clipboard;
-mod preview;
+pub(crate) mod preview;
 pub(crate) mod runtime;
-mod tree;
+pub(crate) mod tree;
 pub(crate) mod wire;
 
 use std::os::unix::ffi::OsStrExt;
@@ -16,7 +16,7 @@ use tokio::net::UnixStream;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-pub use runtime::{install_commands, socket_path};
+pub use runtime::{directory as runtime_directory, install_commands, socket_path};
 pub(crate) use tree::{names, open_directory, relative, rename_exclusive, stage_copy};
 pub use wire::Action;
 
@@ -35,6 +35,125 @@ pub struct ShellRequest {
     pub target: Option<String>,
     pub socket: PathBuf,
     pub overwrite: bool,
+}
+
+pub struct WebRequest {
+    pub command: String,
+    pub arg: Option<String>,
+    pub out_path: Option<PathBuf>,
+    pub session: String,
+    pub pane: Option<u32>,
+    pub target: Option<String>,
+    pub socket: PathBuf,
+}
+
+pub enum WebOutput {
+    Screenshot(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+pub async fn web_request(command: WebRequest) -> Result<WebOutput> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    const WEB_LIMIT: usize = 16 * 1024 * 1024;
+    let origin = match (command.socket.parent(), command.pane) {
+        (Some(runtime), Some(pane)) => {
+            erhu_protocol::preview_origin::path(runtime, &command.session, pane)
+                .and_then(|path| erhu_protocol::preview_origin::claim(&path))
+                .unwrap_or_else(|_| Some(erhu_protocol::preview_origin::Origin::Ambiguous))
+        }
+        _ => None,
+    };
+    let mut body = serde_json::Map::new();
+    body.insert(
+        "cmd".into(),
+        serde_json::Value::String(command.command.clone()),
+    );
+    if let Some(arg) = command.arg {
+        let key = match command.command.as_str() {
+            "dom" => "selector",
+            "eval" => "script",
+            "open" => "target",
+            _ => "arg",
+        };
+        body.insert(key.into(), serde_json::Value::String(arg));
+    }
+    let payload = serde_json::to_vec(&serde_json::Value::Object(body))?;
+    let mut socket = UnixStream::connect(&command.socket)
+        .await
+        .with_context(|| format!("connect to Erhu service at {}", command.socket.display()))?;
+    wire::send_json(
+        &mut socket,
+        wire::REQUEST,
+        &wire::Request {
+            session: command.session,
+            target: command.target,
+            origin,
+            offer: wire::Offer {
+                action: Action::Web,
+                name: command.command.as_bytes().to_vec(),
+            },
+        },
+    )
+    .await?;
+    let (mut input, mut output) = socket.into_split();
+    timeout(
+        Duration::from_secs(30),
+        wire::expect(&mut input, wire::ACCEPT),
+    )
+    .await
+    .context("wait for client web preview")??;
+    for chunk in payload.chunks(erhu_protocol::MAX_PAYLOAD) {
+        wire::write(&mut output, wire::DATA, chunk).await?;
+    }
+    wire::write(&mut output, wire::DONE, &[]).await?;
+    let mut response = Vec::new();
+    let mut buffer = [0; erhu_protocol::MAX_PAYLOAD];
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let (kind, bytes) = wire::read(&mut input, &mut buffer).await?;
+            match kind {
+                wire::DATA => {
+                    ensure!(
+                        response.len() + bytes.len() <= WEB_LIMIT,
+                        "web response exceeds 16 MiB"
+                    );
+                    response.extend_from_slice(bytes);
+                }
+                wire::DONE => break,
+                _ => bail!("unexpected web response frame {kind}"),
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("wait for web preview response")??;
+
+    if command.command == "screenshot" {
+        let dest = match command.out_path {
+            Some(path) => std::path::absolute(path)?,
+            None => {
+                let dir = runtime::directory()?;
+                let shots = dir.join("web-screenshots");
+                std::fs::create_dir_all(&shots)?;
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                shots.join(format!("shot-{stamp}-{}.png", std::process::id()))
+            }
+        };
+        let parent = dest.parent().context("invalid screenshot output path")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        tmp.write_all(&response)?;
+        tmp.persist(&dest)?;
+        Ok(WebOutput::Screenshot(dest))
+    } else {
+        Ok(WebOutput::Bytes(response))
+    }
 }
 
 pub async fn request(mut command: ShellRequest) -> Result<()> {
@@ -121,6 +240,7 @@ pub async fn request(mut command: ShellRequest) -> Result<()> {
                     return Err(error);
                 }
             }
+            Action::Web => bail!("use erhu-web for web preview queries"),
         }
         Ok(())
     }
@@ -145,7 +265,7 @@ pub(crate) async fn listen(connection: &Connection, mut options: ClientOptions) 
                         let path = match offer.action {
                             Action::Get => options.receive_dir.clone(),
                             Action::Put => options.upload.take(),
-                            Action::Preview => None,
+                            Action::Preview | Action::Web => None,
                         };
                         jobs.spawn(run_client_offer(send, recv, offer, path, options.open_preview));
                     }
@@ -209,6 +329,7 @@ async fn run_client_offer(
                 eprintln!("\r\nErhu uploaded {}\r", source.display());
             }
             Action::Preview => bail!("client must opt in with --open-preview"),
+            Action::Web => bail!("CLI client does not host a web preview"),
         }
         Ok(())
     }

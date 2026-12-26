@@ -1,6 +1,9 @@
 mod mutations;
-use crate::files::{broker::Hub, wire};
+pub(crate) mod ports;
+mod watch;
+use crate::files::{broker::Hub, preview, tree, wire};
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use erhu_protocol::MAX_PAYLOAD;
 use serde::Deserialize;
 use serde_json::json;
@@ -8,6 +11,7 @@ use std::{
     collections::HashSet,
     fs,
     io::{BufWriter, Read, Seek, Write},
+    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -18,6 +22,7 @@ use tokio::time::timeout;
 const LIMIT: usize = 16 * 1024 * 1024;
 static WRITER: Mutex<()> = Mutex::new(());
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+static STREAM_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -32,6 +37,7 @@ struct Request {
     previous: String,
     dir: Option<bool>,
     destination: String,
+    overwrite: bool,
 }
 
 // Workspace operations use separate QUIC connections. Only a live terminal
@@ -48,11 +54,15 @@ struct Project {
 }
 
 impl Pane {
-    fn new(cwd: PathBuf) -> Self {
+    pub(crate) fn new(cwd: PathBuf) -> Self {
         Self {
             cwd,
             opened: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn cwd_path(&self) -> &Path {
+        &self.cwd
     }
 
     fn project(&self, limit: Option<&Path>, refresh: bool) -> Result<Project> {
@@ -106,12 +116,23 @@ impl Pane {
 
 pub async fn handle(
     hub: &Hub,
+    connection: &quinn::Connection,
     body: &[u8],
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
 ) -> Result<()> {
-    let slot = SLOTS.try_acquire().context("工作区忙，请重试")?;
     let q: Request = serde_json::from_slice(body)?;
+    if matches!(
+        q.op.as_str(),
+        "download" | "upload" | "preview" | "tunnel" | "tunnel_pool" | "watch"
+    ) {
+        let _stream_slot = STREAM_SLOTS
+            .try_acquire()
+            .context("工作区流通道忙，请重试")?;
+        return handle_streaming(hub, connection, q, send, recv).await;
+    }
+
+    let slot = SLOTS.try_acquire().context("工作区忙，请重试")?;
     let mut data = Vec::new();
     if q.op == "save" {
         timeout(Duration::from_secs(30), async {
@@ -136,6 +157,19 @@ pub async fn handle(
     let out = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let limit = std::env::var_os("ERHU_WORKSPACE_ROOT").map(PathBuf::from);
+        if q.op == "ports" {
+            let root = hub
+                .workspaces(q.client.as_deref())
+                .ok()
+                .and_then(|panes| resolve_project_for_request(&panes, limit.as_deref(), &q).ok())
+                .map(|p| p.root);
+            let list = ports::list_ports(root.as_deref());
+            return Ok(serde_json::to_vec(&list)?);
+        }
+        if q.op == "resolvePath" {
+            let panes = hub.workspaces(q.client.as_deref()).unwrap_or_default();
+            return resolve_clicked_path(&hub, &panes, limit.as_deref(), &q);
+        }
         let panes = hub.workspaces(q.client.as_deref())?;
         dispatch(&panes, limit.as_deref(), q, data)
     })
@@ -145,6 +179,240 @@ pub async fn handle(
         wire::write(send, wire::DATA, part).await?;
     }
     wire::write(send, wire::DONE, &[]).await
+}
+
+async fn handle_streaming(
+    hub: &Hub,
+    connection: &quinn::Connection,
+    q: Request,
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+) -> Result<()> {
+    if q.op == "tunnel" {
+        return ports::tunnel(q.port, send, recv).await;
+    }
+    if q.op == "tunnel_pool" {
+        return ports::tunnel_pool(q.port, connection, send, recv).await;
+    }
+    let hub = hub.clone();
+    let limit = std::env::var_os("ERHU_WORKSPACE_ROOT").map(PathBuf::from);
+    let op = q.op.clone();
+    let path = q.path.clone();
+    let destination = q.destination.clone();
+    let overwrite = q.overwrite;
+    let project = tokio::task::spawn_blocking(move || {
+        let panes = hub.workspaces(q.client.as_deref())?;
+        resolve_project_for_request(&panes, limit.as_deref(), &q)
+    })
+    .await??;
+
+    match op.as_str() {
+        "download" => {
+            ensure!(!path.is_empty(), "下载路径不能为空");
+            let target = checked(&project.root, &path)?;
+            tree::send(send, &target).await
+        }
+        "upload" => {
+            let dir = checked(&project.root, &path)?;
+            ensure!(dir.is_dir(), "上传目标必须是目录");
+            ensure!(
+                !destination.is_empty() && !destination.eq_ignore_ascii_case(".git"),
+                "无效上传文件名"
+            );
+            let leaf = tree::name(destination.as_bytes())?;
+            let target = dir.join(leaf);
+            wire::write(send, wire::ACCEPT, &[]).await?;
+            tree::receive(recv, &target, overwrite).await?;
+            wire::write(send, wire::DONE, &[]).await
+        }
+        "preview" => {
+            let mut target = checked(&project.root, &path)?;
+            if target.is_dir() {
+                let index_rel = if path.is_empty() {
+                    "index.html".to_owned()
+                } else {
+                    format!("{}/index.html", path.trim_end_matches('/'))
+                };
+                target = checked(&project.root, &index_rel)?;
+            }
+            let root = preview::open_site(&target)?;
+            let name = target.file_name().context("缺少入口文件名")?.as_bytes();
+            wire::send_json(send, wire::ACCEPT, &json!({"entry": STANDARD.encode(name)})).await?;
+            if let Err(error) = preview::serve(recv, send, &root).await
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_none_or(|e| e.kind() != std::io::ErrorKind::UnexpectedEof)
+            {
+                return Err(error);
+            }
+            Ok(())
+        }
+        "watch" => watch::run(&project.root, send, recv).await,
+        _ => bail!("未知工作区流请求"),
+    }
+}
+
+fn resolve_project_for_request(
+    panes: &[Arc<Pane>],
+    limit: Option<&Path>,
+    q: &Request,
+) -> Result<Project> {
+    let limit = limit
+        .map(|dir| -> Result<PathBuf> {
+            ensure!(
+                dir.is_absolute() && dir.is_dir(),
+                "ERHU_WORKSPACE_ROOT 必须是有效的绝对目录"
+            );
+            Ok(dir.canonicalize()?)
+        })
+        .transpose()?;
+    resolve(panes, limit.as_deref(), q)
+}
+
+fn parse_clicked_target(raw: &str) -> (&str, Option<u32>, Option<u32>) {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '<' | '>'));
+    let trimmed = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+
+    // Handle `#L10` or `#L10-L20` fragment
+    if let Some((base, frag)) = trimmed.split_once('#') {
+        let frag = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l'));
+        if let Some(frag) = frag {
+            let mut parts = frag.split('-');
+            let start = parts.next().and_then(|s| s.parse::<u32>().ok());
+            let end = parts.next().and_then(|s| {
+                s.strip_prefix('L')
+                    .or_else(|| s.strip_prefix('l'))
+                    .unwrap_or(s)
+                    .parse::<u32>()
+                    .ok()
+            });
+            if start.is_some() {
+                return (base, start, end);
+            }
+        }
+    }
+
+    // Handle trailing `:line` or `:line:col`
+    let mut path = trimmed;
+    let mut line = None;
+    if let Some((head, tail)) = path.rsplit_once(':')
+        && let Ok(num) = tail.parse::<u32>()
+    {
+        if let Some((head2, tail2)) = head.rsplit_once(':')
+            && let Ok(line_num) = tail2.parse::<u32>()
+        {
+            path = head2;
+            line = Some(line_num);
+        } else {
+            path = head;
+            line = Some(num);
+        }
+    }
+    (path, line, None)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            nix::unistd::User::from_uid(nix::unistd::geteuid())
+                .ok()
+                .flatten()
+                .map(|u| u.dir)
+        })
+}
+
+fn resolve_clicked_path(
+    hub: &Hub,
+    panes: &[Arc<Pane>],
+    limit: Option<&Path>,
+    q: &Request,
+) -> Result<Vec<u8>> {
+    let limit = limit
+        .map(|dir| -> Result<PathBuf> {
+            ensure!(
+                dir.is_absolute() && dir.is_dir(),
+                "ERHU_WORKSPACE_ROOT 必须是有效的绝对目录"
+            );
+            Ok(dir.canonicalize()?)
+        })
+        .transpose()?;
+
+    let (raw_path, line, end_line) = parse_clicked_target(&q.path);
+    ensure!(!raw_path.is_empty(), "路径不能为空");
+
+    // Expand leading `~` or `~/`
+    let expanded = if raw_path == "~" {
+        home_dir().context("无法解析主目录")?
+    } else if let Some(rest) = raw_path.strip_prefix("~/") {
+        home_dir().context("无法解析主目录")?.join(rest)
+    } else if Path::new(raw_path).is_absolute() {
+        PathBuf::from(raw_path)
+    } else {
+        let base = if !q.cwd.is_empty() && Path::new(&q.cwd).is_absolute() {
+            PathBuf::from(&q.cwd)
+        } else if let Some(pane) = panes.first() {
+            pane.cwd.clone()
+        } else if let Some(ref root) = limit {
+            root.clone()
+        } else {
+            bail!("无法确定相对路径的基准目录");
+        };
+        base.join(raw_path)
+    };
+
+    let target = expanded.canonicalize().context("目标路径不存在")?;
+    ensure!(
+        limit.as_deref().is_none_or(|base| target.starts_with(base)),
+        "目标路径超出 ERHU_WORKSPACE_ROOT"
+    );
+    ensure!(
+        !target
+            .components()
+            .any(|n| n.as_os_str().eq_ignore_ascii_case(".git")),
+        "不能审阅 .git 目录"
+    );
+
+    let is_dir = target.is_dir();
+    let dir_for_project = if is_dir {
+        target.clone()
+    } else {
+        target
+            .parent()
+            .context("无法解析文件所在目录")?
+            .to_path_buf()
+    };
+    let project = Pane::new(dir_for_project.clone()).project(limit.as_deref(), true)?;
+    let relative = target
+        .strip_prefix(&project.root)
+        .unwrap_or(Path::new(""))
+        .to_string_lossy()
+        .into_owned();
+    let branch = if project.git {
+        output(git(&project.root).args(["branch", "--show-current"])).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let active_root = panes
+        .first()
+        .and_then(|p| p.project(limit.as_deref(), false).ok())
+        .map(|p| p.root);
+    let in_active = active_root.as_deref() == Some(project.root.as_path());
+    hub.remember_workspace(project.root.clone());
+
+    Ok(serde_json::to_vec(&json!({
+        "root": project.root,
+        "path": relative,
+        "dir": is_dir,
+        "git": project.git,
+        "branch": String::from_utf8_lossy(&branch).trim(),
+        "line": line,
+        "endLine": end_line,
+        "inActiveWorkspace": in_active,
+    }))?)
 }
 
 fn checked(root: &Path, name: &str) -> Result<PathBuf> {
@@ -225,9 +493,19 @@ fn dispatch(
         } else {
             Vec::new()
         };
-        return Ok(serde_json::to_vec(
-            &json!({"canDelete":true,"canManageFiles":true,"root":project.root,"git":project.git,"branch":String::from_utf8_lossy(&branch).trim()}),
-        )?);
+        return Ok(serde_json::to_vec(&json!({
+            "canDelete": true,
+            "canManageFiles": true,
+            "canTransfer": true,
+            "canPreview": true,
+            "canPorts": true,
+            "canTunnel": true,
+            "canWatch": true,
+            "canResolvePath": true,
+            "root": project.root,
+            "git": project.git,
+            "branch": String::from_utf8_lossy(&branch).trim(),
+        }))?);
     }
     if q.op == "list" {
         return list(&project, &q.path);
@@ -344,10 +622,9 @@ fn run(cwd: &Path, q: Request, data: Vec<u8>) -> Result<Vec<u8>> {
         return Ok(vec![]);
     }
     if q.op == "dev" {
-        let ports = std::env::var("ERHU_PREVIEW_PORTS").unwrap_or_default();
         ensure!(
-            ports.split(',').any(|p| p.trim().parse() == Ok(q.port)),
-            "该端口未加入 ERHU_PREVIEW_PORTS"
+            ports::is_port_allowed(q.port)?,
+            "该端口未放行（非当前用户监听端口且未加入 ERHU_PREVIEW_PORTS）"
         );
         ensure!(
             q.path.starts_with('/') && !q.path.contains(['\r', '\n', '#']),
@@ -618,6 +895,11 @@ mod tests {
             serde_json::from_slice(&dispatch(&panes, None, at("open", &root), vec![])?)?;
         assert_eq!(open["canDelete"], true);
         assert_eq!(open["canManageFiles"], true);
+        assert_eq!(open["canTransfer"], true);
+        assert_eq!(open["canPreview"], true);
+        assert_eq!(open["canPorts"], true);
+        assert_eq!(open["canTunnel"], true);
+        assert_eq!(open["canWatch"], true);
         let remove = |path: &str, dir| {
             dispatch(
                 &panes,
@@ -867,6 +1149,54 @@ mod tests {
         assert_eq!(changes()?, b"M\0test\0");
         assert_eq!(run(&dir, req("changes", ""), vec![])?, b"U\0test\0");
         assert!(output(git(&dir).arg("ls-files"))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_clicked_paths_with_lines_and_cross_repo_roots() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let base = t.path().canonicalize()?;
+        let active_dir = base.join("active");
+        let other_repo = base.join("other");
+        fs::create_dir_all(&active_dir)?;
+        fs::create_dir_all(other_repo.join("src"))?;
+        output(git(&other_repo).arg("init"))?;
+        let file = other_repo.join("src/app.swift");
+        fs::write(&file, "let x = 1\n")?;
+
+        let hub = Hub::default();
+        let panes = [Arc::new(Pane::new(active_dir.clone()))];
+        let query = Request {
+            op: "resolvePath".into(),
+            path: format!("file://{}#L10-L25", file.display()),
+            ..Default::default()
+        };
+        let resolved: serde_json::Value =
+            serde_json::from_slice(&resolve_clicked_path(&hub, &panes, None, &query)?)?;
+        assert_eq!(resolved["root"], other_repo.to_string_lossy().as_ref());
+        assert_eq!(resolved["path"], "src/app.swift");
+        assert_eq!(resolved["git"], true);
+        assert_eq!(resolved["line"], 10);
+        assert_eq!(resolved["endLine"], 25);
+        assert_eq!(resolved["inActiveWorkspace"], false);
+
+        // Once resolved, reading from the linked workspace root succeeds.
+        let linked = hub.workspaces(None)?;
+        let read_req = Request {
+            op: "read".into(),
+            cwd: other_repo.to_string_lossy().into_owned(),
+            path: "src/app.swift".into(),
+            ..Default::default()
+        };
+        assert_eq!(dispatch(&linked, None, read_req, vec![])?, b"let x = 1\n");
+
+        // ERHU_WORKSPACE_ROOT boundary is strictly enforced.
+        let blocked = resolve_clicked_path(&hub, &panes, Some(&active_dir), &query);
+        assert!(blocked.is_err());
+
+        // Also parses `:line:col` suffixes.
+        let (p, l, e) = parse_clicked_target("src/main.rs:42:8");
+        assert_eq!((p, l, e), ("src/main.rs", Some(42), None));
         Ok(())
     }
 }

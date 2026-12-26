@@ -130,16 +130,23 @@ Erhu 0.1.11 引入 `Workspace`（ID 32），该版本要求配置 `ERHU_WORKSPAC
 
 | op | 参数及返回值 |
 | --- | --- |
-| open | `cwd` 为终端当前绝对路径。指定 `client` 时可以留空，由服务端从该连接的活动窗格读取。返回含 `root`、`branch`、`git` 的 JSON 对象。从 0.1.15 起，`canManageFiles` 为 true 表示支持 create、copy、move。仅当 `canDelete` 为 true 时客户端可请求删除。后续请求以 `root` 作为 `cwd` |
+| open | `cwd` 为终端当前绝对路径。指定 `client` 时可以留空，由服务端从该连接的活动窗格读取。返回含 `root`、`branch`、`git` 的 JSON 对象。`canManageFiles` 为 true 表示支持 create/copy/move，`canDelete` 表示支持删除，`canTransfer` 表示支持客户端主动 download/upload，`canPreview` 表示支持客户端主动静态 preview，`canPorts` 表示支持 ports 探测，`canTunnel` 表示支持 tunnel/tunnel_pool，`canWatch` 表示支持实时目录监听，`canResolvePath` 表示支持跨目录路径点击解析。后续请求以 `root` 作为 `cwd` |
+| resolvePath | 解析终端中点击的路径（支持 `~/`、绝对路径、相对路径、`file://` 及 `:line` / `#L10-L20` 后缀），遵循 `ERHU_WORKSPACE_ROOT` 限制。返回 `{"root","path","dir","git","branch","line","endLine","inActiveWorkspace"}` 并将目标项目根加入本次连接已打开项目列表，便于直接跨仓库打开文件审阅 |
 | list、read | `path` 是相对路径。列目录返回 JSON 对象数组，每项包含 `name`、`dir`。从 0.1.14 起，Git 忽略的条目可附带 `ignored: true`，未提供时按普通条目展示。读取文件返回原始字节 |
 | save | 发送串联的原文与 UTF-8 新内容，按 `Data` 分帧并以空 `Done` 结束。`original` 为原文字节数。远端内容与原文不一致时拒绝写入 |
 | create | 新建空文件或空目录。`path` 是完整项目相对路径，父目录须存在。新建、复制、移动均须携带布尔值 `dir` 指定目录或普通文件，拒绝历史版本、项目根、路径中的 .git 和符号链接。目标已存在则失败，成功返回空 Done |
 | copy | 从 `path` 复制到 `destination`（含新名称的项目相对路径）。仅在服务端复制，先在目标目录暂存，完成后再安装。包含隐藏和忽略的文件，内部符号链接按链接复制，特殊文件会导致复制失败。复制或移动目录时拒绝嵌套 Git 仓库、跨设备遍历和放入自身或子目录 |
 | move | 同 copy 的路径参数。同文件系统内原子改名或移动。客户端剪切只记录源路径，在粘贴时发送 move |
 | delete | `path` 为项目内非空相对路径，`dir` 必须为布尔值，false 删除普通文件，true 递归删除目录。类型不匹配、历史版本、目标或上级为符号链接、路径或子树包含 .git 均拒绝。目录内的链接只删除链接本身。成功返回空 Done。删除不进废纸篓，遇到并发修改或权限错误可能部分完成，客户端应刷新目录 |
+| download | 客户端主动流式下载文件或整个目录。`path` 为项目内非空相对路径。服务端按文件传输协议依次发送 `Entry`、`Data` 帧，最后以空 `Done` 结束（不受 16 MiB 响应上限限制） |
+| upload | 客户端主动流式上传文件或目录到工作区。`path` 为目标目录相对路径（空字符串表示项目根），`destination` 为单个目标文件/目录名，`overwrite` 为布尔值。服务端校验后返回空 `Accept`（18），随后客户端按 `Entry`/`Data`/`Done` 流式上传，服务端原子落盘并返回空 `Done` |
+| preview | 客户端主动打开工作区静态站点预览（替代命令行 `erhu-wv`）。`path` 为 HTML 文件或含 `index.html` 的目录相对路径。服务端校验后返回 `Accept`（18）及 JSON `{"entry":"<base64 文件名>"}`，随后在同一条流上按 `Fetch`/`Resource`/`Data` 循环提供资源，关闭流即结束 |
+| ports | 扫描当前 Unix 用户在服务端本机监听的回环/通配 TCP 端口（过滤其他登录用户），合并 `ERHU_PREVIEW_PORTS`。返回 JSON 数组，每项含 `port`、`pid`、`process`、`cwd`、`inWorkspace`、`allowed` |
+| tunnel / tunnel_pool | 通用本机 TCP 端口隧道（支持 HTTP POST、Cookie、WebSocket、HMR）。仅放行 `ERHU_PREVIEW_PORTS` 或当前用户监听的端口（可通过 `ERHU_AUTO_PREVIEW_PORTS=0` 关闭自动放行）。`tunnel` 校验后返回空 `Accept`（18），随后该流切换为原始双向字节流直连 `127.0.0.1:<port>`（自动回退 `::1`）。`tunnel_pool` 在首条控制流返回空 `Accept`（18）后保持打开，客户端可在**同一 QUIC 连接**上并发打开最多 30 条额外双向流，每条流直接透明桥接到目标端口，无需重复握手 |
+| watch | 实时监听工作区文件树及 `.git` 浅层状态变更（Linux 优先 `inotify`，实例不足时自动回退轮询）。服务端返回空 `Accept`（18）后，防抖推送 `Data` 帧 JSON `{"files":true,"git":false,"overflow":false,"paths":["..."]}`，客户端关闭流结束监听 |
 | changes、diff、lastFile | `base` 为 `HEAD`、`last` 或快照树 ID。变更列表用 NUL 分隔状态和路径，未跟踪文件标为 `U`。差异按 `path` 查询，重命名可附 `previous`。lastFile 读取 HEAD 版本 |
 | snapshot | 返回当前工作树快照的 Git 树 ID，不改变暂存区 |
-| dev | `port` 须在 `ERHU_PREVIEW_PORTS` 中，`path` 以斜杠开头。返回本机 HTTP GET 响应正文 |
+| dev | `port` 须满足端口放行策略（当前用户监听端口或 `ERHU_PREVIEW_PORTS`），`path` 以斜杠开头。返回本机 HTTP GET 响应正文 |
 
 ## 服务端发起的操作流
 
@@ -151,7 +158,7 @@ Erhu 0.1.11 引入 `Workspace`（ID 32），该版本要求配置 `ERHU_WORKSPAC
 
 | ID | 消息 | payload |
 | --- | --- | --- |
-| 17 | `Offer` | UTF-8 JSON `{"action":"get","name":"..."}`。action 为 `get`、`put` 或 `preview`，name 是单个文件名的 Base64 |
+| 17 | `Offer` | UTF-8 JSON `{"action":"get","name":"..."}`。action 为 `get`、`put`、`preview` 或 `web`，name 是单个文件名或子命令名的 Base64 |
 | 18 | `Accept` | 下载、预览为空；上传为 JSON `{"name":"..."}`，填写用户选中的本地上传项的基础文件名 |
 | 19 | `Entry` | UTF-8 JSON，见下文 |
 | 20 | `Data` | 原始文件字节，非空，最长 16 KiB |

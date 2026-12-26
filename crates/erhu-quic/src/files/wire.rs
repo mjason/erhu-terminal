@@ -20,6 +20,7 @@ pub enum Action {
     Get,
     Put,
     Preview,
+    Web,
 }
 
 #[derive(Deserialize, Serialize)]
