@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use erhu_protocol::native_status::{LocalCommand, LocalEvent, View};
+use erhu_protocol::native_status::{LocalCommand, LocalEvent, TabAction, View};
 use erhu_protocol::{Kind, MAX_PAYLOAD, NATIVE_METRICS, NATIVE_SPC, SelectTab};
 use quinn::{Connection, RecvStream, SendStream};
 use serde_json::json;
@@ -99,26 +99,78 @@ impl Channel {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Action {
+    Select,
+    Spc(u32, String),
+    Tab(TabAction),
+    TaskInput(erhu_protocol::native_status::TaskInput),
+}
+
 struct Request {
     target: SelectTab,
-    spc: Option<(u32, String)>,
+    action: Action,
 }
 
 impl Request {
-    fn decode(kind: Kind, body: &[u8], spc: bool) -> Result<Self> {
+    fn decode(kind: Kind, body: &[u8], capabilities: u32) -> Result<Self> {
         match kind {
+            Kind::TaskInput if capabilities & erhu_protocol::TASK_INPUT != 0 && body.len() > 20 => {
+                let target = SelectTab::decode(&body[..20])?;
+                let input: erhu_protocol::native_status::TaskInput =
+                    serde_json::from_slice(&body[20..])?;
+                ensure!(
+                    input.generation.is_some() != input.ended.is_some(),
+                    "ambiguous input target"
+                );
+                Ok(Self {
+                    target,
+                    action: Action::TaskInput(input),
+                })
+            }
             Kind::SelectTab => Ok(Self {
                 target: SelectTab::decode(body)?,
-                spc: None,
+                action: Action::Select,
             }),
-            Kind::SpcAction if spc && (25..=27).contains(&body.len()) => {
+            Kind::MoveTab | Kind::RenameTab | Kind::CloseTab
+                if capabilities & erhu_protocol::TAB_ACTIONS != 0 && body.len() >= 20 =>
+            {
+                let target = SelectTab::decode(&body[..20])?;
+                let action = match (kind, &body[20..]) {
+                    (Kind::MoveTab, rest) if rest.len() == 9 && rest[8] <= 1 => {
+                        let anchor = u64::from_be_bytes(rest[..8].try_into()?);
+                        ensure!(target.tab_id != anchor, "self move");
+                        TabAction::Move {
+                            anchor,
+                            after: rest[8] == 1,
+                        }
+                    }
+                    (Kind::RenameTab, rest) if rest.len() <= 1024 => {
+                        let name = std::str::from_utf8(rest)?;
+                        ensure!(
+                            !name.chars().any(char::is_control) && name.chars().count() <= 256,
+                            "invalid title"
+                        );
+                        TabAction::Rename(name.trim().into())
+                    }
+                    (Kind::CloseTab, []) => TabAction::Close,
+                    _ => anyhow::bail!("invalid tab action"),
+                };
+                Ok(Self {
+                    target,
+                    action: Action::Tab(action),
+                })
+            }
+            Kind::SpcAction
+                if capabilities & NATIVE_SPC != 0 && (25..=27).contains(&body.len()) =>
+            {
                 let target = SelectTab::decode(&body[..20])?;
                 let pane = u32::from_be_bytes(body[20..24].try_into()?);
                 let path = std::str::from_utf8(&body[24..])?;
                 ensure!(erhu_protocol::spc::is_leaf(path), "invalid SPC action");
                 Ok(Self {
                     target,
-                    spc: Some((pane, path.to_owned())),
+                    action: Action::Spc(pane, path.to_owned()),
                 })
             }
             _ => anyhow::bail!("unexpected status command"),
@@ -137,7 +189,7 @@ impl StatusInput {
             ensure!(capabilities & NATIVE_METRICS != 0, "monitor not negotiated");
             return Ok(Self::Monitor(u32::from_be_bytes(body.try_into()?)));
         }
-        Request::decode(kind, body, capabilities & NATIVE_SPC != 0).map(Self::Command)
+        Request::decode(kind, body, capabilities).map(Self::Command)
     }
 }
 
@@ -207,7 +259,7 @@ async fn relay(
                 } else {
                     source = None;
                     revision += 1;
-                    send_parts(send, epoch, revision, "", None, None, None, None, &[]).await?;
+                    send_parts(send, epoch, revision, "", None, None, None, None, false, &[]).await?;
                 }
             }
             line = async {source.as_mut().unwrap().lines.next_line().await}, if source.is_some() => {
@@ -218,7 +270,7 @@ async fn relay(
                     for id in pending.drain() { result(send, id, "stale_session").await?; }
                     // Remove the previous overlay while Zellij is between sessions.
                     revision += 1;
-                    send_parts(send, epoch, revision, "", None, None, None, None, &[]).await?;
+                    send_parts(send, epoch, revision, "", None, None, None, None, false, &[]).await?;
                     continue;
                 };
                 match serde_json::from_str(&line)? {
@@ -233,7 +285,7 @@ async fn relay(
                 }
             }
             Some(message) = input.recv() => {
-                let Request { target: req, spc: action } = match message {
+                let Request { target: req, action } = match message {
                     StatusInput::Monitor(id) => {
                         if id != 0 && id != subscription {
                             send_sample(send, id).await?;
@@ -246,8 +298,15 @@ async fn relay(
                 if let Some(src) = source.as_mut().filter(|_| req.epoch == epoch && revision > 0) {
                     ensure!(pending.len() < 16 && pending.insert(req.request_id), "too many or duplicate pending status requests");
                     let command = match action {
-                        Some((pane, path)) => LocalCommand::Spc {id: req.request_id, tab: req.tab_id, pane, path},
-                        None => LocalCommand::Select {id: req.request_id, tab: req.tab_id},
+                        Action::Spc(pane, path) => LocalCommand::Spc {id: req.request_id, tab: req.tab_id, pane, path},
+                        Action::Tab(action) if current.as_ref().is_some_and(|v| v.can_move_tab) => LocalCommand::Tab {id:req.request_id,tab:req.tab_id,action},
+                        Action::Tab(_) => {
+                            pending.remove(&req.request_id);
+                            result(send,req.request_id,"failed").await?;
+                            continue;
+                        }
+                        Action::TaskInput(input) => LocalCommand::TaskInput { id:req.request_id,tab:req.tab_id,input },
+                        Action::Select => LocalCommand::Select {id: req.request_id, tab: req.tab_id},
                     };
                     if src.command(command).await.is_err() {
                         pending.remove(&req.request_id);
@@ -292,6 +351,7 @@ async fn send_view(
         view.bar_row,
         metrics,
         view.spc_pane.filter(|_| spc),
+        view.can_move_tab,
         &view.tabs,
     )
     .await
@@ -306,6 +366,7 @@ async fn send_parts(
     row: Option<usize>,
     metrics: Option<&str>,
     spc_pane: Option<u32>,
+    can_move_tab: bool,
     tabs: &[erhu_protocol::native_status::Tab],
 ) -> Result<()> {
     // Leave room for escaped titles, session metadata and two 4096-byte paths.
@@ -354,7 +415,7 @@ async fn send_parts(
             .collect();
         let mut snapshot = json!({
             "epoch":epoch.to_string(), "revision":revision.to_string(), "session":session.chars().take(256).collect::<String>(),
-            "activeTabId":active.map(|id| id.to_string()), "barRow":row, "metrics":metrics, "tabs":tabs, "part":part, "parts":parts
+            "canMoveTab":can_move_tab, "activeTabId":active.map(|id| id.to_string()), "barRow":row, "metrics":metrics, "tabs":tabs, "part":part, "parts":parts
         });
         if part == 0
             && let Some(pane) = spc_pane
@@ -375,6 +436,73 @@ async fn send_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_input_requires_capability_and_one_guard() {
+        use serde_json::Value;
+        let header = [
+            7u32.to_be_bytes().as_slice(),
+            &8u64.to_be_bytes(),
+            &9u64.to_be_bytes(),
+        ]
+        .concat();
+        let decode = |v: &Value, mask| {
+            let mut body = header.clone();
+            body.extend(serde_json::to_vec(v).unwrap());
+            Request::decode(Kind::TaskInput, &body, mask)
+        };
+        let caps = erhu_protocol::TASK_INPUT;
+        let mut v = json!({"instance":"one","pane":10,"cwd":"/work","process":"codex",
+                           "text":"follow up","bracketed":true});
+        assert!(decode(&v, caps).is_err());
+        v["generation"] = json!(10);
+        assert!(decode(&v, 0).is_err());
+        assert!(matches!(
+            decode(&v, caps).unwrap().action,
+            Action::TaskInput(_)
+        ));
+        v["ended"] = json!(99);
+        assert!(decode(&v, caps).is_err());
+        v["generation"] = Value::Null;
+        assert!(decode(&v, caps).is_ok());
+    }
+
+    #[test]
+    fn tab_actions_require_capability_and_exact_payload() {
+        let mut body = [
+            7u32.to_be_bytes().as_slice(),
+            &8u64.to_be_bytes(),
+            &9u64.to_be_bytes(),
+            &10u64.to_be_bytes(),
+            &[1],
+        ]
+        .concat();
+        let caps = erhu_protocol::TAB_ACTIONS;
+        assert!(Request::decode(Kind::MoveTab, &body, 0).is_err());
+        for len in 0..body.len() {
+            assert!(Request::decode(Kind::MoveTab, &body[..len], caps).is_err());
+        }
+        assert_eq!(
+            Request::decode(Kind::MoveTab, &body, caps).unwrap().action,
+            Action::Tab(TabAction::Move {
+                anchor: 10,
+                after: true
+            })
+        );
+        body[28] = 2;
+        assert!(Request::decode(Kind::MoveTab, &body, caps).is_err());
+        assert!(Request::decode(Kind::CloseTab, &body, caps).is_err());
+        assert!(Request::decode(Kind::CloseTab, &body[..20], caps).is_ok());
+        assert!(Request::decode(Kind::RenameTab, &body, caps).is_err());
+        body.truncate(20);
+        body.extend("审阅".as_bytes());
+        assert_eq!(
+            Request::decode(Kind::RenameTab, &body, caps)
+                .unwrap()
+                .action,
+            Action::Tab(TabAction::Rename("审阅".into()))
+        );
+    }
 
     #[test]
     fn monitor_requires_negotiation_and_an_exact_id() {
@@ -401,7 +529,7 @@ mod tests {
         ]
         .concat();
         body.extend_from_slice(b"wmh");
-        let request = Request::decode(Kind::SpcAction, &body, true).unwrap();
+        let request = Request::decode(Kind::SpcAction, &body, NATIVE_SPC).unwrap();
         assert_eq!(
             request.target,
             SelectTab {
@@ -410,13 +538,13 @@ mod tests {
                 tab_id: 9
             }
         );
-        assert_eq!(request.spc, Some((10, "wmh".into())));
-        assert!(Request::decode(Kind::SpcAction, &body, false).is_err());
-        assert!(Request::decode(Kind::SelectTab, &body, true).is_err());
+        assert_eq!(request.action, Action::Spc(10, "wmh".into()));
+        assert!(Request::decode(Kind::SpcAction, &body, 0).is_err());
+        assert!(Request::decode(Kind::SelectTab, &body, NATIVE_SPC).is_err());
         for len in 0..body.len() {
-            assert!(Request::decode(Kind::SpcAction, &body[..len], true).is_err());
+            assert!(Request::decode(Kind::SpcAction, &body[..len], NATIVE_SPC).is_err());
         }
         body.push(b'c');
-        assert!(Request::decode(Kind::SpcAction, &body, true).is_err());
+        assert!(Request::decode(Kind::SpcAction, &body, NATIVE_SPC).is_err());
     }
 }

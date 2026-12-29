@@ -47,6 +47,8 @@ pub enum TabActivityState {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
+    #[serde(default)]
+    pub can_move_tab: bool,
     pub session: String,
     pub active_tab_id: u64,
     #[serde(default)]
@@ -63,9 +65,32 @@ pub enum LocalEvent {
     Result { id: u32, status: String },
 }
 
+/// Only accepted on the native status channel for the attached terminal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskInput {
+    pub instance: String,
+    pub pane: u32,
+    pub process: String,
+    pub cwd: String,
+    pub text: String,
+    pub bracketed: bool,
+    pub generation: Option<u64>,
+    pub ended: Option<u64>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum LocalCommand {
+    TaskInput {
+        id: u32,
+        tab: u64,
+        input: TaskInput,
+    },
     Enable,
+    Tab {
+        id: u32,
+        tab: u64,
+        action: TabAction,
+    },
     Select {
         id: u32,
         tab: u64,
@@ -76,4 +101,51 @@ pub enum LocalCommand {
         pane: u32,
         path: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TabAction {
+    Move { anchor: u64, after: bool },
+    Rename(String),
+    Close,
+}
+
+/// Calculate the gap after removing the source, using positions at execution time.
+pub fn insertion_index(source: usize, anchor: usize, after: bool) -> usize {
+    if source == anchor {
+        return source;
+    }
+    anchor - usize::from(source < anchor) + usize::from(after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moves_preserve_every_other_pair() {
+        for n in 2..12 {
+            for source in 0..n {
+                for anchor in 0..n {
+                    for after in [false, true] {
+                        let mut ids: Vec<_> = (0..n).collect();
+                        ids.remove(source);
+                        let index = insertion_index(source, anchor, after);
+                        ids.insert(index, source);
+                        if source == anchor {
+                            assert_eq!(source, index);
+                        } else {
+                            assert_eq!(
+                                ids.iter().position(|id| *id == anchor).unwrap()
+                                    + usize::from(after),
+                                index + usize::from(!after)
+                            );
+                        }
+                        ids.remove(index);
+                        assert!(ids.is_sorted());
+                    }
+                }
+            }
+        }
+    }
 }

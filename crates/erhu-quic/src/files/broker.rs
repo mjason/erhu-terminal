@@ -217,9 +217,12 @@ impl Hub {
     pub(crate) fn remember_workspace(&self, client: Option<&str>, dir: PathBuf) {
         let mut clients = self.clients.lock().unwrap();
         let pane = Arc::new(Pane::new(dir.clone()));
-        if let Some(id) = client
-            && let Some(peer) = clients.peers.get_mut(id)
-        {
+        if let Some(id) = client {
+            // A disconnect between resolving and registering must never turn
+            // a per-client root into a shared registration.
+            let Some(peer) = clients.peers.get_mut(id) else {
+                return;
+            };
             peer.linked_workspaces
                 .retain(|existing| existing.cwd_path() != dir.as_path());
             peer.linked_workspaces.push_front(pane);

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 erhu-metrics = { path = "../erhu-metrics" }
 erhu-protocol.workspace = true
 erhu-tty.workspace = true

@@ -41,6 +41,7 @@ use crate::route::NotificationEnd;
 use crate::SharedKeybinds;
 
 mod attention;
+mod erhu_tasks;
 mod event_subscribers;
 mod hidden_bars;
 mod erhu_status;
@@ -709,6 +710,7 @@ pub enum ScreenInstruction {
     SetTabBellFlash(usize, bool), // tab_id, is_flashing
     HostTerminalFocusChanged(ClientId, bool),
     ErhuStatus(ClientId, u64, erhu_status::Request),
+    ErhuInspect(serde_json::Value, tokio::sync::mpsc::UnboundedSender<serde_json::Value>),
     SetClientHostTerminalEnv(ClientId, BTreeMap<String, String>),
     ForwardDesktopNotifications {
         pane_id: u32,
@@ -1476,7 +1478,7 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::HostTerminalFocusChanged(..) => {
                 ScreenContext::HostTerminalFocusChanged
             },
-            ScreenInstruction::ErhuStatus(..) | ScreenInstruction::SetClientHostTerminalEnv(..) => {
+            ScreenInstruction::ErhuInspect(..) | ScreenInstruction::ErhuStatus(..) | ScreenInstruction::SetClientHostTerminalEnv(..) => {
                 ScreenContext::SetClientHostTerminalEnv
             },
             ScreenInstruction::ForwardDesktopNotifications { .. } => {
@@ -2235,6 +2237,7 @@ pub(crate) struct Screen {
     erhu_menus: HashMap<ClientId, erhu_spc::Menu>,
     erhu_bars: HashMap<ClientId, erhu_spc::Bar>,
     erhu_status_clients: HashMap<ClientId, erhu_status::Binding>,
+    erhu_tasks: erhu_tasks::Journal,
     erhu_preview_bridges: Rc<RefCell<HashMap<ClientId, String>>>,
     client_host_terminal_env: HashMap<ClientId, BTreeMap<String, String>>,
     last_forwarded_osc7: HashMap<ClientId, Option<String>>,
@@ -2619,6 +2622,7 @@ impl Screen {
             erhu_menus: HashMap::new(),
             erhu_bars: HashMap::new(),
             erhu_status_clients: HashMap::new(),
+            erhu_tasks: Default::default(),
             erhu_preview_bridges: Rc::default(),
             client_host_terminal_env: HashMap::new(),
             last_forwarded_osc7: HashMap::new(),
@@ -11065,6 +11069,7 @@ pub(crate) fn screen_thread_main(
         nested_session_handling,
         session_id,
     );
+    screen.start_erhu_inspector();
     screen.default_keybinds = default_keybinds;
     screen.live_views.borrow_mut().captures = live_view_captures;
     screen.default_context_menu_config = config.context_menu.clone();
@@ -13614,6 +13619,9 @@ pub(crate) fn screen_thread_main(
             },
             ScreenInstruction::HostTerminalFocusChanged(client_id, focused) => {
                 screen.host_terminal_focus_changed(client_id, focused);
+            },
+            ScreenInstruction::ErhuInspect(query, reply) => {
+                let _ = reply.send(screen.inspect_erhu_tasks(query));
             },
             ScreenInstruction::ErhuStatus(id, generation, request) => {
                 screen.handle_erhu_status(id, generation, request);

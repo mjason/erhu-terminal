@@ -289,7 +289,11 @@ async fn handle(
                 enabled |= erhu_protocol::EXTERNAL_STATUS;
             }
             enabled |= erhu_protocol::NATIVE_STATUS
-                | (mask & (erhu_protocol::NATIVE_SPC | erhu_protocol::NATIVE_METRICS));
+                | (mask
+                    & (erhu_protocol::NATIVE_SPC
+                        | erhu_protocol::NATIVE_METRICS
+                        | erhu_protocol::TAB_ACTIONS
+                        | erhu_protocol::TASK_INPUT));
         }
         if registration.resume_id.is_some() {
             enabled |= erhu_protocol::SESSION_RESUME;

@@ -1,5 +1,6 @@
 mod mutations;
 pub(crate) mod ports;
+mod tools;
 mod watch;
 use crate::files::{broker::Hub, preview, tree, wire};
 use anyhow::{Context, Result, bail, ensure};
@@ -134,7 +135,7 @@ pub async fn handle(
 
     let slot = SLOTS.try_acquire().context("工作区忙，请重试")?;
     let mut data = Vec::new();
-    if q.op == "save" {
+    if matches!(q.op.as_str(), "save" | "tools") {
         timeout(Duration::from_secs(30), async {
             let mut buf = [0; MAX_PAYLOAD];
             loop {
@@ -157,6 +158,12 @@ pub async fn handle(
     let out = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let limit = std::env::var_os("ERHU_WORKSPACE_ROOT").map(PathBuf::from);
+        if q.op == "tools" && matches!(q.path.as_str(), "handoffs" | "forgetHandoff") {
+            return tools::list_handoffs(&q.path, &data, limit.as_deref());
+        }
+        if q.op == "tools" && matches!(q.path.as_str(), "tasks" | "taskDetail" | "commandBlocks") {
+            return tools::inspect(&q.path, &data, limit.as_deref());
+        }
         if q.op == "ports" {
             let root = hub
                 .workspace_sets(q.client.as_deref())
@@ -173,7 +180,7 @@ pub async fn handle(
             return resolve_clicked_path(&hub, &primary, limit.as_deref(), &q);
         }
         let (primary, linked) = hub.workspace_sets(q.client.as_deref())?;
-        dispatch_with_linked(&primary, &linked, limit.as_deref(), q, data)
+        dispatch_with_linked(&hub, &primary, &linked, limit.as_deref(), q, data)
     })
     .await??;
     ensure!(out.len() <= LIMIT, "响应超过 16 MiB");
@@ -481,10 +488,11 @@ fn dispatch(
     q: Request,
     data: Vec<u8>,
 ) -> Result<Vec<u8>> {
-    dispatch_with_linked(panes, &[], limit, q, data)
+    dispatch_with_linked(&Hub::default(), panes, &[], limit, q, data)
 }
 
 fn dispatch_with_linked(
+    hub: &Hub,
     primary: &[Arc<Pane>],
     linked: &[Arc<Pane>],
     limit: Option<&Path>,
@@ -502,6 +510,9 @@ fn dispatch_with_linked(
         .transpose()?;
     let project = resolve_with_linked(primary, linked, limit.as_deref(), &q)?;
     if q.op == "open" {
+        // Keep only the root already validated by resolve_with_linked. A later
+        // cd may change the focused pane, never the target of an existing save.
+        hub.remember_workspace(q.client.as_deref(), project.root.clone());
         let branch = if project.git {
             output(git(&project.root).args(["branch", "--show-current"])).unwrap_or_default()
         } else {
@@ -515,6 +526,7 @@ fn dispatch_with_linked(
             "canPorts": true,
             "canTunnel": true,
             "canWatch": true,
+            "canWorkbench": true,
             "canResolvePath": true,
             "root": project.root,
             "git": project.git,
@@ -523,6 +535,9 @@ fn dispatch_with_linked(
     }
     if q.op == "list" {
         return list(&project, &q.path);
+    }
+    if q.op == "tools" {
+        return tools::run(&project, &q.path, &data);
     }
     run(&project.root, q, data)
 }
@@ -563,7 +578,7 @@ fn resolve_with_linked(
             }
         }
     }
-    // Linked workspaces (from explicit `resolvePath`) only match an explicit non-empty `cwd`.
+    // Linked workspaces (from open or resolvePath) only match an explicit non-empty cwd.
     if !q.cwd.is_empty() && requested.is_absolute() {
         for pane in linked {
             if opening && pane.cwd == requested {
@@ -842,6 +857,7 @@ mod tests {
             fs::create_dir(dir)?;
         }
         let mut view = View {
+            can_move_tab: true,
             session: "main".into(),
             active_tab_id: 1,
             external_status: false,
@@ -1191,6 +1207,37 @@ mod tests {
     }
 
     #[test]
+    fn keep_open_project_across_terminal_directory_change() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let base = t.path().canonicalize()?;
+        let first = base.join("a");
+        let second = base.join("b");
+        fs::create_dir_all(&first)?;
+        fs::create_dir_all(&second)?;
+        fs::write(first.join("one"), "a")?;
+        fs::write(second.join("one"), "b")?;
+        let hub = Hub::default();
+        let dirs = [Arc::new(Pane::new(first.clone()))];
+        let next = [Arc::new(Pane::new(second.clone()))];
+        dispatch_with_linked(&hub, &dirs, &[], None, at("open", &first), vec![])?;
+        let (_, linked) = hub.workspace_sets(None)?;
+        let mut read = at("read", &first);
+        read.path = "one".into();
+        assert_eq!(
+            dispatch_with_linked(&hub, &next, &linked, None, read, vec![])?,
+            b"a"
+        );
+        let mut save = at("save", &first);
+        save.path = "one".into();
+        save.original = 1;
+        dispatch_with_linked(&hub, &next, &linked, None, save, b"ax".to_vec())?;
+        assert_eq!(fs::read(first.join("one"))?, b"x");
+        assert_eq!(fs::read(second.join("one"))?, b"b");
+        assert!(resolve_with_linked(&next, &linked, Some(&second), &at("read", &first)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn resolves_clicked_paths_with_lines_and_cross_repo_roots() -> Result<()> {
         let t = tempfile::tempdir()?;
         let base = t.path().canonicalize()?;
@@ -1228,7 +1275,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            dispatch_with_linked(&primary, &linked, None, read_req, vec![])?,
+            dispatch_with_linked(&hub, &primary, &linked, None, read_req, vec![])?,
             b"let x = 1\n"
         );
         let empty_open = Request {

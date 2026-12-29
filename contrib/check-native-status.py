@@ -432,6 +432,67 @@ async def check_resume(root, port, token, ca="cert.pem"):
     print("Idle resume, explicit join, concurrent admission, takeover and detach passed.")
 
 
+async def check_tab_actions(binary, env, root, port, token):
+    """Verify the shared order and per-client selection on the actual status stream."""
+    subprocess.run([binary, "attach", "--create-background", "reorder"], env=env, check=True, timeout=10, capture_output=True)
+    async with attach(root, port, token, 0x61, 105, 30, "reorder", 0x61) as (_, _, streams):
+        reader, writer = await streams.get()
+        async with attach(root, port, token, 0x61, 105, 30, "reorder", 0x61) as (_, _, other):
+            second, peer = await other.get()
+
+            async def wait(reader, condition, reply=None):
+                view = None
+                tabs = []
+                async with asyncio.timeout(12):
+                    while reply or not view:
+                        kind, payload = await receive(reader)
+                        obj = json.loads(payload)
+                        if kind == 31:
+                            assert obj == dict(requestId=reply[0], status=reply[1]), obj
+                            reply = None
+                        elif kind == 29:
+                            if obj["part"] == 0:
+                                tabs = []
+                            tabs.extend(obj["tabs"])
+                            if obj["part"] + 1 == obj["parts"]:
+                                obj["tabs"] = tabs
+                                if condition(obj):
+                                    view = obj
+                    return view
+
+            initial = await wait(reader, lambda v: v["tabs"])
+            assert initial.get("canMoveTab")
+            for name in ("B", "C"):
+                subprocess.run([binary, "-s", "reorder", "action", "new-tab", "--no-focus", "--name", name],
+                               env=env, timeout=10, check=True, capture_output=True)
+            order = lambda v: [int(t["id"]) for t in v["tabs"]]
+            current = await wait(reader, lambda v: len(v["tabs"]) == 3)
+            other_view = await wait(second, lambda v: len(v["tabs"]) == 3)
+            epoch = int(current["epoch"])
+            a, b, c = order(current)
+            frame(writer, 30, struct.pack(">IQQ", 1, epoch, b))
+            selected = lambda v: v["activeTabId"] == str(b)
+            await wait(reader, selected, (1, "ok"))
+            frame(writer, 37, struct.pack(">IQQQB", 2, epoch, c, a, 0))
+            await wait(reader, lambda v: order(v) == [c, a, b] and selected(v), (2, "ok"))
+            await wait(second, lambda v: order(v) == [c, a, b] and v["activeTabId"] == other_view["activeTabId"])
+            frame(writer, 38, struct.pack(">IQQ", 3, epoch, c) + "文档".encode())
+            await wait(reader, lambda v: v["tabs"][0]["title"] == "文档", (3, "ok"))
+            frame(peer, 39, struct.pack(">IQQ", 4, int(other_view["epoch"]), c))
+            await wait(second, lambda v: order(v) == [a, b], (4, "ok"))
+            await wait(reader, lambda v: order(v) == [a, b])
+            for request, e, anchor, status in ((5, epoch, c, "tab_not_found"), (6, epoch+1, b, "stale_session")):
+                frame(writer, 37, struct.pack(">IQQQB", request, e, a, anchor, 1))
+                while True:
+                    kind, payload = await receive(reader)
+                    if kind == 31:
+                        assert json.loads(payload) == dict(requestId=request, status=status), payload
+                        break
+            frame(writer, 37, struct.pack(">IQQQB", 7, epoch, a, b, 1))
+            await wait(reader, lambda v: order(v) == [b, a] and selected(v), (7, "ok"))
+            print("Two clients, per-client selection, shared reorder, rename, close, stale drops passed.")
+
+
 async def main(binary, root):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ZELLIJ") and k != "TMUX"}
     env.update(TMPDIR=str(root), ZELLIJ_SOCKET_DIR=str(root / "socket"), XDG_CACHE_HOME=str(root / "cache"),
@@ -455,6 +516,7 @@ async def main(binary, root):
             line = await server.stderr.readline()
             assert b"erhu service listening" in line, line
             port = int(line.split(b":")[-1])
+            await check_tab_actions(binary, env, root, port, token)
             await check_external(root, port, token)
             await check_monitor(root, port, token)
             await check_spc(root, port, token)

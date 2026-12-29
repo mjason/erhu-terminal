@@ -661,6 +661,9 @@ pub trait Pane {
     fn scroll_to_previous_prompt(&mut self, _client_id: ClientId) {}
     fn scroll_to_next_prompt(&mut self, _client_id: ClientId) {}
     fn select_command_at_scroll_position(&mut self, _client_id: ClientId) {}
+    fn erhu_command_outputs(&self, _count: usize) -> Vec<String> {
+        Vec::new()
+    }
     fn copy_last_command_output(&mut self) -> Option<String> {
         None
     }

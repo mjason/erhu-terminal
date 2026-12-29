@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -365,11 +367,10 @@ fn is_loopback_or_wildcard(ip_hex: &str, ipv6: bool) -> bool {
     false
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn parses_proc_net_tcp_and_discovers_real_listener() -> Result<()> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -388,7 +389,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn parses_proc_net_lines_for_v4_and_v6() {
         let v4 = "   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000 100 0 0 10 0";

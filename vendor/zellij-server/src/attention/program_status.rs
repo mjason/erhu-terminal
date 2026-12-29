@@ -181,10 +181,20 @@ pub fn parse(params: &[&[u8]], bell_terminated: bool) -> Option<ProgramStatusMes
     }))
 }
 
+/// Assigned at the OSC source so even transitions between two client polls count.
+/// An instance-wide serial also prevents a reused pane or record ID matching an old run.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TaskStamp {
+    pub transition: u64,
+    pub generation: Option<u64>,
+    pub started: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProgramStatusRecords {
     records: BTreeMap<String, (u64, ProgramStatusRecord)>,
     sequence: u64,
+    stamps: BTreeMap<String, TaskStamp>,
     working_since: BTreeMap<String, u64>,
     worked: BTreeMap<String, u64>,
 }
@@ -242,8 +252,41 @@ impl ProgramStatusRecords {
             },
         }
     }
+    pub(crate) fn task_stamp(&self, id: &Option<String>) -> Option<TaskStamp> {
+        self.stamps.get(&record_key(id)).copied()
+    }
+
+    fn update_stamp(&mut self, key: &str, record: &ProgramStatusRecord, now: u64) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let previous = self.records.get(key).map(|(_, row)| row);
+        if previous.is_some_and(|p| {
+            p.state() == record.state() && p.kind == record.kind && p.app == record.app
+        }) {
+            return;
+        }
+        let transition = NEXT.fetch_add(1, Ordering::Relaxed);
+        let stamp = self.stamps.entry(key.to_owned()).or_default();
+        stamp.transition = transition;
+        match record.state() {
+            ProgramState::Working => {
+                stamp.generation = Some(transition);
+                stamp.started = Some(now);
+            },
+            ProgramState::Done
+                if previous
+                    .is_some_and(|p| p.state() == ProgramState::Working && p.app == record.app) => {
+            },
+            _ => {
+                stamp.generation = None;
+                stamp.started = None;
+            },
+        }
+    }
+
     fn forget_missing(&mut self) {
         let records = &self.records;
+        self.stamps.retain(|key, _| records.contains_key(key));
         self.working_since
             .retain(|key, _| records.contains_key(key));
         self.worked.retain(|key, _| records.contains_key(key));
@@ -281,6 +324,7 @@ impl ProgramStatusRecords {
                         self.records.remove(&oldest);
                     }
                 }
+                self.update_stamp(&key, &record, now_ms);
                 self.sequence += 1;
                 self.follow_work(&key, record.state(), now_ms);
                 let changed = self
@@ -610,6 +654,37 @@ mod tests {
         let (status, record) = records.deciding_record().unwrap();
         assert_eq!(status, AttentionStatus::Working);
         assert_eq!(record.id, None);
+    }
+
+    #[test]
+    fn task_identity_survives_progress_but_not_a_second_run_or_clear() {
+        let mut records = ProgramStatusRecords::default();
+        let mut send = |s, now| {
+            records.apply(parse_body(s).unwrap(), now);
+            records.task_stamp(&None).unwrap_or_default()
+        };
+        let first = send("state=working", 10);
+        assert!(first.generation.is_some());
+        assert_eq!(
+            first.generation,
+            send("state=working:progress=55", 11).generation
+        );
+        assert_eq!(first.generation, send("state=done", 12).generation);
+        let next = send("state=working", 12);
+        assert_ne!(first.generation, next.generation);
+        let blocked = send("state=blocked:kind=auth", 14);
+        assert_eq!(
+            blocked.transition,
+            send("state=blocked:kind=auth", 15).transition
+        );
+        assert_ne!(
+            blocked.transition,
+            send("state=blocked:kind=question", 16).transition
+        );
+        assert_eq!(send("state=done", 17).generation, None);
+        let third = send("state=working", 18);
+        send("state=clear", 18);
+        assert_ne!(third.generation, send("state=working", 18).generation);
     }
 
     #[test]

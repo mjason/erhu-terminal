@@ -376,6 +376,14 @@ impl AttentionTracker {
             .map(|t| t.records.all())
             .unwrap_or_default()
     }
+    pub(crate) fn task_stamp(
+        &self,
+        pane_id: &PaneId,
+        id: &Option<String>,
+    ) -> Option<super::program_status::TaskStamp> {
+        self.panes.get(pane_id)?.records.task_stamp(id)
+    }
+
     pub(crate) fn visible_program_status(
         &self,
         pane_id: &PaneId,

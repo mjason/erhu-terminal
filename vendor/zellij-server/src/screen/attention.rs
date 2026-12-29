@@ -253,6 +253,7 @@ impl Screen {
             self.apply_attention_markers(changed);
         }
         if !events.is_empty() {
+            self.record_commands(&events);
             self.send_attention_events(events);
         }
         if has_changes || summary_stale {

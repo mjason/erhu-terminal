@@ -4124,6 +4124,47 @@ impl Grid {
         Some(output)
     }
 
+    // The journal can receive several command completions in a single PTY read.
+    // Keep empty entries aligned and stop at OSC 133 D, before the next prompt.
+    pub fn erhu_command_outputs(&self, count: usize) -> Vec<String> {
+        let mut outputs = Vec::new();
+        if count == 0 || !self.osc133_markers_seen {
+            return outputs;
+        }
+        let last_line = (self.viewport.len() + self.lines_below.len()) as isize - 1;
+        let first_line = (-(self.lines_above.len() as isize)).max(last_line - 1024);
+        let mut end = None;
+        for line in (first_line..=last_line).rev() {
+            let Some(row) = self.row_at(line) else { continue };
+            for marker in row.osc133_markers.iter().rev() {
+                let position = Self::osc133_marker_position(line, marker.column);
+                match marker.kind {
+                    Osc133MarkerKind::End(_) => {
+                        if end.replace(position).is_some() {
+                            outputs.push(String::new());
+                        }
+                    },
+                    Osc133MarkerKind::Output => {
+                        if let Some(boundary) = end.take() {
+                            let text = self.command_output_text(position, boundary);
+                            outputs.push(text.unwrap_or_default());
+                        }
+                    },
+                    _ => {},
+                }
+                if outputs.len() == count {
+                    return outputs;
+                }
+            }
+        }
+        if let Some(boundary) = end {
+            // The command started outside the bounded window. Return just its tail.
+            let start = Self::osc133_marker_position(first_line, 0);
+            outputs.push(self.command_output_text(start, boundary).unwrap_or_default());
+        }
+        outputs
+    }
+
     pub fn last_completed_command_output(&self) -> Option<(String, Position, Position)> {
         if !self.osc133_markers_seen {
             return None;

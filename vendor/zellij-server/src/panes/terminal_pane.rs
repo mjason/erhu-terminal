@@ -841,6 +841,9 @@ impl Pane for TerminalPane {
             self.set_should_render(true);
         }
     }
+    fn erhu_command_outputs(&self, count: usize) -> Vec<String> {
+        self.grid.erhu_command_outputs(count)
+    }
     fn copy_last_command_output(&mut self) -> Option<String> {
         let (output, start, end) = self.grid.last_completed_command_output()?;
         self.grid.set_command_output_flash(start, end);

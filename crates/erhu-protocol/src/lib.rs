@@ -21,6 +21,8 @@ pub const NATIVE_SPC: u32 = 8;
 pub const NATIVE_METRICS: u32 = 16;
 /// With NATIVE_STATUS, all reported rows belong to the terminal.
 pub const EXTERNAL_STATUS: u32 = 0x20;
+pub const TAB_ACTIONS: u32 = 0x40;
+pub const TASK_INPUT: u32 = 0x80;
 pub type ResumeId = [u8; 16];
 
 pub fn decode_capabilities(bytes: &[u8]) -> io::Result<(u32, &[u8])> {
@@ -77,6 +79,10 @@ pub enum Kind {
     SpcAction = 34,
     MetricsSubscription = 35,
     MetricsSample = 36,
+    MoveTab = 37,
+    RenameTab = 38,
+    CloseTab = 39,
+    TaskInput = 40,
     ClipboardUpload = 25,
     ClipboardFileUpload = 26,
     AttachWithCapabilities = 27,
@@ -110,6 +116,10 @@ impl TryFrom<u8> for Kind {
             34 => Ok(Self::SpcAction),
             35 => Ok(Self::MetricsSubscription),
             36 => Ok(Self::MetricsSample),
+            37 => Ok(Self::MoveTab),
+            38 => Ok(Self::RenameTab),
+            39 => Ok(Self::CloseTab),
+            40 => Ok(Self::TaskInput),
             25 => Ok(Self::ClipboardUpload),
             26 => Ok(Self::ClipboardFileUpload),
             27 => Ok(Self::AttachWithCapabilities),

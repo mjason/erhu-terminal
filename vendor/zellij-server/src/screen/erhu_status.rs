@@ -2,7 +2,7 @@
 // Only the worker touches sockets. Slow clients retain one pending view.
 use super::*;
 use erhu_protocol::native_status::{
-    self, LocalCommand, LocalEvent, TabActivity, TabActivityState, View,
+    self, LocalCommand, LocalEvent, TabAction, TabActivity, TabActivityState, View,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -14,6 +14,8 @@ use zellij_utils::session_events::CliEvent;
 pub enum Request {
     Enable,
     Select(u32, u64),
+    Tab(u32, u64, TabAction),
+    TaskInput(u32, u64, native_status::TaskInput),
     Spc(u32, u64, u32, String),
     Closed,
 }
@@ -71,7 +73,9 @@ impl Screen {
                             let Some(line) = line? else {break};
                             dispatch(match serde_json::from_str(&line)? {
                                 LocalCommand::Enable => Request::Enable,
+                                LocalCommand::TaskInput { id, tab, input } => Request::TaskInput(id, tab, input),
                                 LocalCommand::Spc { id, tab, pane, path } => Request::Spc(id, tab, pane, path),
+                                LocalCommand::Tab { id, tab, action } => Request::Tab(id, tab, action),
                                 LocalCommand::Select { id, tab } => Request::Select(id, tab),
                             })?;
                             continue;
@@ -151,7 +155,7 @@ impl Screen {
         self.candidate_bar(client)
     }
 
-    fn erhu_tab_activity(&self) -> BTreeMap<usize, TabActivity> {
+    pub(super) fn erhu_tab_activity(&self) -> BTreeMap<usize, TabActivity> {
         self.tabs
             .values()
             .filter_map(|tab| {
@@ -294,6 +298,7 @@ impl Screen {
                 let mut tabs: Vec<_> = self.tabs.values().collect();
                 tabs.sort_by_key(|t| t.position);
                 *prev = Some(View {
+                    can_move_tab: true,
                     session: self.session_name.clone(),
                     active_tab_id: active,
                     external_status,
@@ -365,6 +370,81 @@ impl Screen {
                     self.handle_erhu_status(client, generation, Request::Closed);
                     return;
                 }
+            }
+            Request::TaskInput(id, tab, input) => {
+                let results = binding.results.clone();
+                let accepted = binding.enabled
+                    && self.erhu_spc_target(client) == Some(input.pane)
+                    && self.write_task_input(client, tab, input);
+                let status = if accepted { "ok" } else { "failed" };
+                if results
+                    .try_send(LocalEvent::Result {
+                        id,
+                        status: status.into(),
+                    })
+                    .is_err()
+                {
+                    self.handle_erhu_status(client, generation, Request::Closed);
+                    return;
+                }
+            }
+            Request::Tab(id, tab, action) => {
+                let results = binding.results.clone();
+                let status = if !binding.enabled {
+                    "failed"
+                } else if let Some((key, source)) = self
+                    .tabs
+                    .iter()
+                    .find(|(_, t)| t.erhu_status_id == tab)
+                    .map(|(key, t)| (*key, t.position))
+                {
+                    match action {
+                        TabAction::Move { anchor, after } => {
+                            if let Some(pos) = self
+                                .tabs
+                                .values()
+                                .find(|t| t.erhu_status_id == anchor)
+                                .map(|t| t.position)
+                            {
+                                let index = native_status::insertion_index(source, pos, after);
+                                if self.move_tab_to_position(key, index) {
+                                    "ok"
+                                } else {
+                                    "failed"
+                                }
+                            } else {
+                                "tab_not_found"
+                            }
+                        }
+                        TabAction::Rename(name) => {
+                            if let Some(tab) = self.tabs.get_mut(&key) {
+                                tab.name = clean_string_from_control_and_linebreak(&name);
+                            }
+                            self.log_and_report_session_state().non_fatal();
+                            "ok"
+                        }
+                        TabAction::Close => {
+                            if self.close_tab_by_id(key).is_ok() {
+                                "ok"
+                            } else {
+                                "failed"
+                            }
+                        }
+                    }
+                } else {
+                    "tab_not_found"
+                };
+                if results
+                    .try_send(LocalEvent::Result {
+                        id,
+                        status: status.into(),
+                    })
+                    .is_err()
+                {
+                    self.handle_erhu_status(client, generation, Request::Closed);
+                    return;
+                }
+                self.update_erhu_views();
             }
             Request::Select(id, tab) => {
                 let results = binding.results.clone();

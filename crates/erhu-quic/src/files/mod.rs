@@ -70,6 +70,8 @@ pub async fn web_request(command: WebRequest) -> Result<WebOutput> {
         "cmd".into(),
         serde_json::Value::String(command.command.clone()),
     );
+    body.insert("session".into(), serde_json::json!(&command.session));
+    body.insert("pane".into(), serde_json::json!(command.pane));
     if let Some(arg) = command.arg {
         let key = match command.command.as_str() {
             "dom" => "selector",
@@ -80,6 +82,7 @@ pub async fn web_request(command: WebRequest) -> Result<WebOutput> {
         body.insert(key.into(), serde_json::Value::String(arg));
     }
     let payload = serde_json::to_vec(&serde_json::Value::Object(body))?;
+    ensure!(payload.len() <= 64 * 1024, "web query exceeds 64 KiB");
     let mut socket = UnixStream::connect(&command.socket)
         .await
         .with_context(|| format!("connect to Erhu service at {}", command.socket.display()))?;
